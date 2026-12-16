@@ -27,6 +27,20 @@ above (WorkBuddy domestic edition / workbuddy-cn only):
 - Continuous integration verifies every push; release packaging runs only on
   manual dispatch, and published packages come from locally verified artifacts.
 
+Modifications made on 2026-12-16 by the maintainer of
+https://github.com/Ray9426/workdaddy-cn (WorkBuddy domestic edition only):
+- Extended the smart account rotation switch (renamed "耗尽重续" / Auto-resume)
+  to handle mid-session credit exhaustion: refresh each account's real credit
+  balance, switch to the account with the largest balance (unlimited first),
+  force-sync the stopped conversation to the new account, then automatically
+  send the existing continue prompt after the client restarts or the page
+  reloads. Model usage limits and rate limits are not treated as exhaustion.
+- Added a persisted resume record (quota-resume.json) with atomic send state
+  so reloads or concurrent monitors cannot send the prompt twice; unconfirmed
+  sends are not retried and non-empty drafts are left untouched.
+- Added 9 regression tests for the resume state machine, candidate selection,
+  switch/session-sync wiring and injection hooks (273 tests / 31 files total).
+
 This program is licensed under the GNU Affero General Public License v3.0 or
 later (AGPL-3.0-or-later). The original upstream license notice is preserved
 in LICENSE; the full GNU AGPL v3 text is in LICENSE.AGPL-3.0.txt.

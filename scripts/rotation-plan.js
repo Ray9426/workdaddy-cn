@@ -1,6 +1,6 @@
 'use strict';
 
-// 智能轮换候选计算：纯函数，不依赖浏览器或 daemon 内部状态，便于 node:test。
+// 耗尽重续候选计算：纯函数，不依赖浏览器或 daemon 内部状态，便于 node:test。
 const DEFAULT_THRESHOLD = 100;
 
 function finiteNumber(value) {

@@ -1298,7 +1298,24 @@ function createModelRateLimitObserver(options) {
       var state = controller.sessionStore.getState() || {};
       [state.error, state.warning].forEach(function (error) {
         var normalized = normalizeAutoContinueError(error);
-        if (!normalized || (normalized.code !== 6004 && normalized.code !== 6000)) return;
+        if (!normalized) return;
+        // 积分耗尽单独通知（即使自动续跑监控关闭也要能触发账号轮换）；模型限流/用量
+        // 上限属于模型维度限制，不当作账号积分耗尽处理。
+        if (normalized.quotaExhausted && !normalized.usageLimited && !normalized.rateLimited &&
+            typeof options.onQuotaExhausted === 'function') {
+          try {
+            var msgState = controller.messageStore && typeof controller.messageStore.getState === 'function'
+              ? controller.messageStore.getState() : {};
+            var latest = selectAutoContinueAssistant(msgState);
+            options.onQuotaExhausted({
+              conversationId: String(controller.conversationId || ''),
+              assistantId: latest && String(latest.id || latest.requestId || ''),
+              code: normalized.code == null ? '' : normalized.code,
+              resetAt: normalized.resetAt || 0,
+            });
+          } catch (_) {}
+        }
+        if (normalized.code !== 6004 && normalized.code !== 6000) return;
         var modelId = normalized.requestModelId || String(state.model || state.modelId || '');
         if (!modelId) return;
         binding.latest = {
@@ -2737,7 +2754,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '派出前当前 Buddy 查询失败': 'Could not load current Buddy before departure', '旅行地点查询失败': 'Could not load travel destinations', 'Buddy 派出失败': 'Buddy departure failed',
     '账号 {account}：Buddy 已派出旅行': 'Account {account}: Buddy departed', '账号 {account}：暂无可用旅行地点': 'Account {account}: No travel destinations available', '账号 {account}：尚未选择 Buddy，暂不派出': 'Account {account}: No Buddy selected; skipping departure',
     '账号 {account}：今天已经处理过旅行，跳过': 'Account {account}: Travel already handled today; skipping', '账号 {account}：旅行处理失败：{reason}': 'Account {account}: Travel failed: {reason}', '部分账号 Buddy 操作失败，请查看运行记录': 'Some Buddy actions failed. Check the run log.',
-    ' 分支到新会话': ' Start a new conversation here', '账号设置': 'Account settings', '悬浮窗口': 'Hover popovers', '排序方式': 'Sort by', '积分不足时的账号切换建议': 'Suggest switching accounts when credits run low', '智能轮换': 'Smart rotation',
+    ' 分支到新会话': ' Start a new conversation here', '账号设置': 'Account settings', '悬浮窗口': 'Hover popovers', '排序方式': 'Sort by', '积分不足时的账号切换建议': 'Suggest switching accounts when credits run low', '耗尽重续': 'Auto-resume',
     '查询失败，请重新选择时间重试': 'Query failed. Select a time range to retry.',
     '查询已中断，请重新选择时间重试': 'Query interrupted. Select a time range to retry.',
     '无法读取查询进度，请重新选择时间重试': 'Could not read progress. Select a time range to retry.',
@@ -8139,7 +8156,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<button class="wbs-acct-eye" type="button" data-act="model-rate-limit-summary" title="模型限制" aria-label="模型限制" aria-expanded="false">' + MODEL_RATE_LIMIT_ICON + '</button>' +
         '</div>' +
         '<div class="wbs-acct-actions">' +
-        '<label class="wbs-smart-rotation" title="积分不足时自动切换账号，不发送任何消息"><span>智能轮换</span><span class="wbs-switch"><input type="checkbox" data-act="smart-rotation" aria-label="智能轮换"><span class="wbs-switch-slider"></span></span></label>' +
+        '<label class="wbs-smart-rotation" title="积分不足时自动切换到积分余额最多的账号；会话因积分耗尽停止时同步该会话并自动发送继续执行"><span>耗尽重续</span><span class="wbs-switch"><input type="checkbox" data-act="smart-rotation" aria-label="耗尽重续"><span class="wbs-switch-slider"></span></span></label>' +
         '<button class="wbs-acct-io wbs-acct-icon" type="button" data-act="token-stats" title="用量统计" aria-label="用量统计">' + TOKEN_STATS_ICON + '</button>' +
         '<button class="wbs-acct-io wbs-acct-icon" type="button" data-act="export" title="选择账号并输入密码后导出备份" aria-label="导出账号">' + EXPORT_ICON + '</button>' +
         '<button class="wbs-acct-io wbs-acct-icon" type="button" data-act="import" title="从加密导出文件导入账号备份" aria-label="导入账号">' + IMPORT_ICON + '</button>' +
@@ -17548,7 +17565,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       c.judgedMessages.add(signature);
       if (!decision.trigger) {
         acLog('controller-completed', { id: snap.assistantId, reason: decision.reason, complete: snap.complete, terminal: snap.terminal });
-        if (controllerCompleted) checkCreditRotationAfterSession();
+        var quotaStopped = !!(snap.quotaExhausted && !snap.usageLimited && !snap.rateLimited) || decision.reason === 'quota-exhausted';
+        if (quotaStopped) handleQuotaExhaustedSnapshot(snap, 'controller');
+        else if (controllerCompleted) checkCreditRotationAfterSession();
         return;
       }
       if (snap.manualStop) { acLog('controller-user-cancelled-skip', { id: snap.assistantId }); return; }
@@ -18215,7 +18234,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       session.judgedMessages.add(signature);
       if (!decision.trigger) {
         acMultiFinishSession(session);
-        if (completed && !session.rotationNotified) {
+        var quotaStoppedMulti = !!(snapshot.quotaExhausted && !snapshot.usageLimited && !snapshot.rateLimited) || decision.reason === 'quota-exhausted';
+        if (quotaStoppedMulti) {
+          handleQuotaExhaustedSnapshot(snapshot, 'multi');
+        } else if (completed && !session.rotationNotified) {
           session.rotationNotified = true;
           checkCreditRotationAfterSession();
         }
@@ -21032,6 +21054,305 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return Math.max(1, Math.ceil(diff / 86400000)) + ' 天';
     }
 
+    /* ———— 积分耗尽自动轮换续跑 ————
+     * 会话因当前账号积分耗尽而停止时：
+     *   1. daemon 刷新各账号真实积分，选出余额最多（无限额度优先）的账号；
+     *   2. /api/switch 携带 resumeSessionId：切换账号并把该会话同步到新账号
+     *      （共享池转移归属；普通模式即使没有同步规则也强制复制这一个会话）；
+     *   3. 客户端重启/页面重载后轮询 /api/quota-resume，打开目标会话并自动
+     *      发送 AC_CONTINUE_TEXT；发送前原子标记 sending，结果回写后停止，
+     *      避免重载或并发导致重复发送。 */
+    var quotaRotationBusy = false;
+    var quotaRotationHandled = Object.create(null);
+    var quotaNoticeTimers = Object.create(null);
+    var quotaResumePollTimer = null;
+    var quotaResumePollInFlight = false;
+    var quotaResumeRunning = null;
+    var quotaResumeNotified = Object.create(null);
+
+    function quotaRotationAccountUid() {
+      if (state.current && state.current.uid) return Promise.resolve(String(state.current.uid));
+      if (!acCurrentUidPromise) {
+        acCurrentUidPromise = api('/api/current').then(function (current) {
+          var uid = String(current && current.uid || '').trim();
+          if (!uid) throw new Error('Current account is not ready');
+          return uid;
+        }).catch(function (error) { acCurrentUidPromise = null; throw error; });
+      }
+      return acCurrentUidPromise;
+    }
+
+    function handleQuotaExhaustedSnapshot(snapshot, source) {
+      if (!snapshot || !snapshot.quotaExhausted) return;
+      if (snapshot.usageLimited || snapshot.rateLimited) return;
+      if (!alive || !CAPS.accounts || !smartRotationEnabled()) return;
+      var convId = String(snapshot.conversationId || '').trim();
+      if (!convId) return;
+      var key = [convId, String(snapshot.assistantId || ''), snapshot.errorCode == null ? '' : snapshot.errorCode].join('|');
+      if (quotaNoticeTimers[key]) return;
+      quotaNoticeTimers[key] = true;
+      setTimeout(function () {
+        delete quotaNoticeTimers[key];
+        if (!alive) return;
+        maybeQuotaExhaustedRotate(snapshot, source || '');
+      }, 600);
+    }
+
+    // 常驻观察者（自动续跑关闭时也在跑）只提供轻量错误通知；这里等待请求真正
+    // 落地为终局后重新读取 controller 快照，避免流式收尾中过早切换账号。
+    function handleQuotaExhaustedNotice(info) {
+      if (!alive || !CAPS.accounts || !smartRotationEnabled()) return;
+      var convId = String(info && info.conversationId || '').trim();
+      if (!convId) return;
+      var key = [convId, String(info.assistantId || ''), info.code == null ? '' : info.code].join('|');
+      if (quotaNoticeTimers[key]) return;
+      var attempts = 0;
+      function check() {
+        if (!alive) { delete quotaNoticeTimers[key]; return; }
+        attempts++;
+        var controllers = [];
+        try {
+          controllers = WBS_COMPAT && typeof WBS_COMPAT.findConversationControllers === 'function'
+            ? WBS_COMPAT.findConversationControllers(document) : [];
+        } catch (_) {}
+        var controller = null;
+        for (var i = 0; i < controllers.length; i++) {
+          if (String((controllers[i] && controllers[i].conversationId) || '') === convId) { controller = controllers[i]; break; }
+        }
+        var snap = controller ? acControllerSnapshot(controller) : null;
+        if (snap && snap.quotaExhausted && !snap.usageLimited && !snap.rateLimited) {
+          if (!snap.busy && !snap.hydrating && !snap.blocked) {
+            delete quotaNoticeTimers[key];
+            maybeQuotaExhaustedRotate(snap, 'observer');
+            return;
+          }
+        } else if (snap && !snap.quotaExhausted) {
+          delete quotaNoticeTimers[key];
+          return;
+        }
+        if (attempts >= 6) { delete quotaNoticeTimers[key]; return; }
+        quotaNoticeTimers[key] = setTimeout(check, 800);
+      }
+      quotaNoticeTimers[key] = setTimeout(check, 700);
+    }
+
+    function maybeQuotaExhaustedRotate(snapshot, source) {
+      if (!alive || !CAPS.accounts || !smartRotationEnabled() || quotaRotationBusy) return;
+      if (!snapshot || !snapshot.quotaExhausted || snapshot.usageLimited || snapshot.rateLimited) return;
+      var conversationId = String(snapshot.conversationId || '').trim();
+      if (!conversationId) return;
+      quotaRotationBusy = true;
+      var release = function () { quotaRotationBusy = false; };
+      quotaRotationAccountUid().then(function (uid) {
+        if (!alive) { release(); return; }
+        var key = [uid, conversationId, String(snapshot.assistantId || ''), snapshot.errorCode == null ? '' : snapshot.errorCode].join('|');
+        if (quotaRotationHandled[key]) { release(); return; }
+        quotaRotationHandled[key] = Date.now();
+        acLog('quota-rotation-trigger', {
+          source: source || '', conversationId: conversationId,
+          assistantId: snapshot.assistantId || '', code: snapshot.errorCode == null ? '' : snapshot.errorCode,
+        });
+        toast('当前账号积分已耗尽，正在选择积分余额最多的账号…', false, root);
+        return api('/api/accounts/quota-rotation-candidate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ currentUid: uid }),
+        }).then(function (result) {
+          if (!alive) return;
+          var candidate = result && result.candidate;
+          if (!result || !result.ok || !candidate || !candidate.uid) {
+            acLog('quota-rotation-no-candidate', { reason: (result && result.reason) || 'none' });
+            toast('当前账号积分已耗尽，未找到有可用积分的其他账号', true, root);
+            return;
+          }
+          acLog('quota-rotation-candidate', {
+            credits: candidate.credits, unlimited: !!candidate.unlimited, fresh: candidate.creditsFresh !== false,
+          });
+          var resumeId = conversationId || (typeof acSwitchConversationId === 'function' ? acSwitchConversationId() : '');
+          if (!resumeId) {
+            toast('未定位到积分耗尽的会话，已取消自动切换', true, root);
+            return;
+          }
+          return api('/api/switch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              uid: candidate.uid,
+              reload: true,
+              currentConversationId: resumeId,
+              resumeSessionId: resumeId,
+              resumeKind: 'quota-exhausted',
+            }),
+          }).then(function (switched) {
+            if (!alive) return;
+            if (switched && switched.ok) {
+              toast('已切换为「' + (switched.nickname || candidate.nickname || candidate.uid) + '」，即将继续执行', false, root);
+              setBuildTimeout(refresh, 1200);
+            }
+          });
+        }).catch(function (error) {
+          // 冷切换会销毁当前渲染进程导致请求中断；页面仍存活时的失败才提示。
+          // 保持 handled 标记，避免同一条耗尽错误被常驻观察者每 5 秒重复触发。
+          if (!alive) return;
+          acLog('quota-rotation-failed', { err: (error && error.message) || '?' });
+          toast('积分耗尽自动轮换失败：' + ((error && error.message) || error), true, root);
+        }).then(release, release);
+      }).catch(function () { release(); });
+    }
+
+    function pollQuotaResume() {
+      if (!alive || !CAPS.accounts || quotaResumePollInFlight || quotaResumeRunning) return;
+      if (!smartRotationEnabled()) return;
+      quotaResumePollInFlight = true;
+      api('/api/quota-resume').then(function (result) {
+        quotaResumePollInFlight = false;
+        if (!alive) return;
+        var record = result && result.record;
+        if (!record || !record.id) return;
+        if (record.status === 'failed') {
+          if (!quotaResumeNotified[record.id]) {
+            quotaResumeNotified[record.id] = true;
+            toast('积分耗尽自动续跑失败：' + (record.error || '未知原因'), true, root);
+          }
+          return;
+        }
+        if (record.status !== 'ready') return;
+        startQuotaResume(record);
+      }).catch(function () { quotaResumePollInFlight = false; });
+    }
+
+    function startQuotaResume(record) {
+      if (!alive || quotaResumeRunning || !record || !record.id) return;
+      var sessionId = String(record.targetSessionId || '').trim();
+      if (!sessionId) {
+        quotaResumeNotified[record.id] = true;
+        toast('积分耗尽自动续跑失败：未找到同步后的会话', true, root);
+        return;
+      }
+      quotaRotationAccountUid().then(function (uid) {
+        if (!alive || quotaResumeRunning) return;
+        // 页面还停留在旧账号（热切换/刷新尚未完成）时等待下一轮轮询。
+        if (uid && record.targetUid && String(uid) !== String(record.targetUid)) return;
+        var run = {
+          id: record.id,
+          uid: String(uid || ''),
+          targetName: record.targetName || '',
+          targetSessionId: sessionId,
+          startedAt: Date.now(),
+          activeSince: 0,
+          lastOpenAt: 0,
+          markSending: false,
+          composerBusySince: 0,
+          finished: false,
+        };
+        quotaResumeRunning = run;
+        acLog('quota-resume-start', { id: run.id, session: run.targetSessionId });
+        toast('已切换到「' + (run.targetName || '新账号') + '」，正在打开会话并继续执行…', false, root);
+        quotaResumeTick(run);
+      }).catch(function () {});
+    }
+
+    function quotaResumeTick(run) {
+      if (!run || run.finished || !alive || quotaResumeRunning !== run) return;
+      if (Date.now() - run.startedAt > 60000) {
+        finishQuotaResume(run, 'failed', '自动继续超时：会话未能就绪');
+        return;
+      }
+      var activeId = typeof acActiveConversationId === 'function' ? String(acActiveConversationId() || '') : '';
+      if (activeId !== run.targetSessionId) {
+        run.activeSince = 0;
+        if (!run.lastOpenAt || Date.now() - run.lastOpenAt > 16000) {
+          run.lastOpenAt = Date.now();
+          try { openCopiedSession(run.targetSessionId, Date.now()); } catch (_) {}
+        }
+        setTimeout(function () { quotaResumeTick(run); }, 900);
+        return;
+      }
+      if (!run.activeSince) run.activeSince = Date.now();
+      var controller = typeof acFindConversationController === 'function' ? acFindConversationController() : null;
+      if (!controller || String(controller.conversationId || '') !== run.targetSessionId) {
+        setTimeout(function () { quotaResumeTick(run); }, 700);
+        return;
+      }
+      var snapshot = acControllerSnapshot(controller);
+      if (!snapshot || snapshot.hydrating || snapshot.busy || snapshot.blocked || Date.now() - run.activeSince < 800) {
+        setTimeout(function () { quotaResumeTick(run); }, 700);
+        return;
+      }
+      if (!acControllerComposerEmpty()) {
+        if (!run.composerBusySince) run.composerBusySince = Date.now();
+        if (Date.now() - run.composerBusySince < 10000) {
+          setTimeout(function () { quotaResumeTick(run); }, 700);
+          return;
+        }
+        finishQuotaResume(run, 'failed', '输入框非空，已放弃自动发送，请手动继续');
+        return;
+      }
+      run.composerBusySince = 0;
+      if (run.markSending) {
+        setTimeout(function () { quotaResumeTick(run); }, 500);
+        return;
+      }
+      run.markSending = true;
+      api('/api/quota-resume/mark-sending', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: run.id, uid: run.uid || '' }),
+      }).then(function (res) {
+        if (!alive || quotaResumeRunning !== run) return;
+        if (!res || !res.ok) {
+          // 记录状态已不是 ready（已被处理/已失败/正在发送）或账号暂不匹配：
+          // 释放本地占用，由下一轮轮询读取最新状态，绝不重复发送。
+          run.markSending = false;
+          quotaResumeRunning = null;
+          return;
+        }
+        acLog('quota-resume-send-call', { id: run.id, session: run.targetSessionId });
+        toast('正在自动发送「' + AC_CONTINUE_TEXT + '」衔接任务…', false, root);
+        var sendPromise;
+        try {
+          sendPromise = controller.sendPrompt({ blocks: [{ type: 'text', text: AC_CONTINUE_TEXT }] }, {
+            _meta: { 'codebuddy.ai': { source: 'workdaddy-quota-resume' } },
+          });
+        } catch (e) {
+          finishQuotaResume(run, 'failed', '底层发送失败，请手动发送');
+          return;
+        }
+        Promise.resolve(sendPromise).then(function (result) {
+          if (result && result.ok === false) throw new Error((result.error && result.error.message) || 'controller-send-rejected');
+          if (!alive || quotaResumeRunning !== run) return;
+          finishQuotaResume(run, 'sent', '');
+        }).catch(function () {
+          // 发送结果未确认：绝不重试，避免重复用户消息。
+          if (!alive || quotaResumeRunning !== run) return;
+          finishQuotaResume(run, 'failed', '发送结果未确认，为避免重复消息已停止重试，请检查会话');
+        });
+      }).catch(function () {
+        run.markSending = false;
+        setTimeout(function () { quotaResumeTick(run); }, 1000);
+      });
+    }
+
+    function finishQuotaResume(run, status, error) {
+      if (!run || run.finished) return;
+      run.finished = true;
+      if (quotaResumeRunning === run) quotaResumeRunning = null;
+      api('/api/quota-resume/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: run.id, status: status, error: error || '' }),
+      }).catch(function () {});
+      quotaResumeNotified[run.id] = true;
+      if (status === 'sent') {
+        acLog('quota-resume-sent', { id: run.id, session: run.targetSessionId });
+        toast('已切换账号并发送「继续执行」，任务已衔接', false, root);
+        setBuildTimeout(refresh, 900);
+      } else {
+        acLog('quota-resume-failed', { id: run.id, error: error || '' });
+        toast('积分耗尽自动续跑失败：' + (error || '未知原因'), true, root);
+      }
+    }
+
     function checkCreditRotationAfterSession() {
       if (smartRotationEnabled()) { maybeSmartRotate('session-complete'); return; }
       if (!CAPS.accounts || !rotationReminderEnabled() || state.open || state.rotationNotice) return;
@@ -21086,7 +21407,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var planCredits = plan.current.credits;
         if (typeof planCredits === 'number' && isFinite(planCredits)) low = planCredits < 100;
       }
-      // 智能轮换开启且当前积分低于 100 时，自动续跑一律不发送；有没有候选都不发送。
+      // 耗尽重续开启且当前积分低于 100 时，自动续跑一律不发送；有没有候选都不发送。
       window.__wbsSmartRotationSuppressAutoContinue = !!(smartRotationEnabled() && low);
     }
 
@@ -21128,7 +21449,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
 
     function maybeSmartRotate(reason) {
-      if (!alive || !CAPS.accounts || !smartRotationEnabled() || smartRotationBusy) return;
+      if (!alive || !CAPS.accounts || !smartRotationEnabled() || smartRotationBusy || quotaRotationBusy) return;
       if (Date.now() - smartRotationLastSwitchAt < SMART_ROTATION_COOLDOWN_MS) return;
       // 只在任务完成回调或积分刷新的稳定点调用；仍有会话在运行/生成时轮换会打断任务。
       if (acRunning || isAnySessionBusy()) return;
@@ -21169,7 +21490,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // 失败后重置冷却，允许稍后重试。
         smartRotationLastSwitchAt = 0;
         if (!alive) return;
-        toast('智能轮换失败：' + ((error && error.message) || error), true, root);
+        toast('耗尽重续失败：' + ((error && error.message) || error), true, root);
       }).finally(function () {
         smartRotationBusy = false;
       });
@@ -21656,6 +21977,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         return WBS_COMPAT.findConversationControllers(document);
       },
       record: acRecordModelRateLimit,
+      onQuotaExhausted: function (info) {
+        try { handleQuotaExhaustedNotice(info); } catch (_) {}
+      },
       setInterval: setBuildInterval,
       clearInterval: function (timer) { clearInterval(timer); },
     });
@@ -21663,6 +21987,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     // 注入完成即按开关状态启动/停止监控（不依赖打开增强面板）
     try { ensureAutoContinueMonitor(); } catch (e) {}
+    // 积分耗尽自动轮换续跑：客户端冷重启/页面重载后轮询待续跑记录，不依赖打开面板
+    if (CAPS.accounts && CAPS.enhance !== false && CAPS.enhance !== 'composer') {
+      setBuildTimeout(pollQuotaResume, 1200);
+      quotaResumePollTimer = setBuildInterval(pollQuotaResume, 2000);
+      registerDisposer(function () {
+        if (quotaResumePollTimer) { try { clearInterval(quotaResumePollTimer); } catch (_) {} quotaResumePollTimer = null; }
+      });
+    }
     // 注入完成即同步会话模块状态（暂存/快捷短语开关 + 短语列表）并应用到输入框按钮显隐
     try { syncSessionModule(); } catch (e) {}
     // 打开面板时校验指令块是否丢失，丢失则自动关闭开关（不弹 toast）

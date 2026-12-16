@@ -272,7 +272,7 @@ const BUILD_RUNTIME_FILES = [
   'windows-process-boundary.js', 'windows-installer-launch.js',
   'windows-startup-recovery.js', 'workbuddy-compat.js', 'inject.js',
   'theme-patches.js', 'theme-text-shadow.js', 'wallpaper-rotation.js',
-  'wallpaper-video.js', 'rotation-plan.js', 'theme-vars.js', 'credit-segments.js',
+  'wallpaper-video.js', 'rotation-plan.js', 'quota-resume.js', 'theme-vars.js', 'credit-segments.js',
   'credit-resource-queries.js', 'credit-request-usage.js', 'credit-history-sync.js',
   'credit-usage-store.js', 'credit-rotation.js', 'token-stats.js', 'growth-active.js',
   'growth-daily.js', 'atomic-file-write.js', 'client-launch-settings.js',

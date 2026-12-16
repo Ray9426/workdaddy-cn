@@ -81,6 +81,7 @@ let sessionSync = require('./session-sync.js');
 const { createSessionPinSync, readPinsInRenderer, applyPinsInRenderer } = require('./session-pin-sync');
 const {createCodeBuddyFiles} = require('./codebuddy-files.js');
 const { createAccountCreditCache } = require('./account-credit-cache.js');
+const { createQuotaResumeStore, publicRecord: publicQuotaResumeRecord } = require('./quota-resume.js');
 const { spawn, spawnSync, execFile } = require('child_process');
 const { createWallpaperRotation, updateWallpaperInRenderer, pickWallpaperDirectory } = require('./wallpaper-rotation');
 const {
@@ -358,6 +359,7 @@ function codeBuddyForeignOwnerIds() {
 }
 const codeBuddyNative = PROFILE.kind === 'codebuddy' ? createCodeBuddyNative({profile: PROFILE, WebSocketCtor}) : null;
 const accountCreditCache = createAccountCreditCache(DATA_DIR);
+const quotaResumeStore = createQuotaResumeStore(path.join(DATA_DIR, 'quota-resume.json'));
 const thirdPartyModels = createThirdPartyImport({ targetFile: workbuddyModelsFile(), dataDir: DATA_DIR });
 const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.existsSync(accountBackupFile(uid)));
 // 版本号：改动 daemon/inject/theme-patches/builtin 资产后递增，launcher 检测到运行中版本不一致会强制用 app 内置代码重启
@@ -628,8 +630,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // #507: explicit cleanup of old Windows client temp files, only before a verified cold launch.
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
-const DAEMON_VERSION = '5.2.3';
-const DAEMON_BUILD_ID = 'release-5.2.3-publish-audit';
+const DAEMON_VERSION = '5.2.4';
+const DAEMON_BUILD_ID = 'release-5.2.4-exhaustion-resume';
 // 进程启动时刻：面板重启等待用它和 pid 一起判断「服务确实换了一个进程」。
 // 只比版本号会在同版本重建包（版本号不变）时永远判不出结果。
 const DAEMON_STARTED_AT = Date.now();
@@ -9000,6 +9002,27 @@ async function buildAutoCopyPlan(sourceUid, targetUid, requestedSessionIds = [])
   return plan;
 }
 
+// 积分耗尽自动续跑依赖的会话同步结束后，把目标会话 ID 写回待办记录；
+// 渲染进程重载后据此打开会话并发送「继续执行」。
+function settleQuotaResumeForJob(job) {
+  const resumeId = String(job && job.quotaResumeId || '').trim();
+  if (!resumeId) return;
+  try {
+    const targetId = String(job && job.openSessionTargetId || '').trim();
+    if (job.status === 'error') {
+      quotaResumeStore.fail(resumeId, job.error || '会话同步失败');
+      log('[quota-resume] 会话同步失败，已放弃自动续跑');
+      return;
+    }
+    const result = quotaResumeStore.attachTarget(resumeId, targetId);
+    if (result && result.ok && result.record) {
+      log('[quota-resume] 会话同步结束 status=' + result.record.status + (targetId ? ' target=' + targetId : ''));
+    }
+  } catch (error) {
+    log('[quota-resume] 回写待续跑记录失败: ' + (error && error.message || error));
+  }
+}
+
 function runAutoCopyQueue() {
   if (autoCopyWorkerRunning || !autoCopyQueue.length) return;
   autoCopyWorkerRunning = true;
@@ -9012,6 +9035,7 @@ function runAutoCopyQueue() {
       job.taskFailed = true;
       job.finishedAt = Date.now();
       log(`[sessions-auto-copy] 任务失败: ${job.error}`);
+      settleQuotaResumeForJob(job);
       const cleanup = setTimeout(() => autoCopyJobs.delete(job.id), 30 * 60 * 1000);
       if (cleanup.unref) cleanup.unref();
       pruneAutoCopyJobs();
@@ -9042,6 +9066,7 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
     targetName: String(accountLabels.targetName || ''),
     openSessionId: String(accountLabels.openSessionId || '').trim(),
     openSessionTargetId: '',
+    quotaResumeId: String(accountLabels.quotaResumeId || '').trim(),
     plan: Array.isArray(plan) ? plan : [],
     total: Array.isArray(plan) ? plan.length : 0,
     processed: 0,
@@ -9216,6 +9241,7 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
     job.status = job.conflicts ? 'conflict' : (job.failed || job.partial ? 'partial' : 'done');
     job.finishedAt = Date.now();
     log(`[sessions-auto-copy] ${sourceUid} -> ${targetUid} 完成 total=${job.total} copied=${job.copied} skipped=${job.skipped} partial=${job.partial} conflicts=${job.conflicts} failed=${job.failed}`);
+    settleQuotaResumeForJob(job);
     const cleanup = setTimeout(() => autoCopyJobs.delete(id), 30 * 60 * 1000);
     if (cleanup.unref) cleanup.unref();
     pruneAutoCopyJobs();
@@ -13843,6 +13869,79 @@ async function refreshCreditRotationAccounts(currentUid, currentResult) {
   return refreshed;
 }
 
+// 会话中途积分耗尽后的轮换候选：优先并发刷新每个有效账号的真实积分（最多 8 秒），
+// 刷新失败/超时的账号回退到本地缓存；身份已过期或被网关拒绝的账号不参与选择。
+// 与日常轮换不同，这里阈值是 0：只要还有正积分就选余额最多的那个账号。
+async function computeQuotaRotationCandidate(currentUid) {
+  const current = String(currentUid || '').trim();
+  const accounts = listAccountsWithRuntimeTokenCache();
+  const now = Date.now();
+  const cachedEnriched = accounts.map((account) => {
+    const cached = isAccountIdentityExpired(account) ? {} : accountCreditCache.get(account.uid);
+    return Object.assign({}, account, cached);
+  });
+  const fresh = new Map();
+  const unusable = new Set();
+  const queue = accounts.filter((account) => String(account.uid) !== current && !isAccountIdentityExpired(account, now));
+  const deadline = now + 8000;
+  const refreshOne = async (account) => {
+    const uid = String(account.uid || '');
+    if (!uid) return;
+    try {
+      const file = accountBackupFile(uid);
+      if (!fs.existsSync(file)) { unusable.add(uid); return; }
+      const raw = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(file, 'utf8'))); // [wd-compat]
+      const token = wdCompatAuthToken(raw && raw.auth);
+      if (!token) { unusable.add(uid); return; }
+      const result = await fetchCredits(token, raw.account || {});
+      if (!result || result.meterError || result.packageError) { unusable.add(uid); return; }
+      const credits = typeof result.credits === 'number' && Number.isFinite(result.credits) ? result.credits : null;
+      if (result.unlimited !== true && credits === null) { unusable.add(uid); return; }
+      try { accountCreditCache.set(uid, result); } catch (_) {}
+      fresh.set(uid, result);
+    } catch (error) {
+      if (error && error.expired) unusable.add(uid);
+    }
+  };
+  const workers = [0, 1, 2].map(async () => {
+    for (;;) {
+      if (Date.now() >= deadline) return;
+      const account = queue.shift();
+      if (!account) return;
+      await refreshOne(account);
+    }
+  });
+  let timer = null;
+  try {
+    await Promise.race([
+      Promise.all(workers),
+      new Promise((resolve) => { timer = setTimeout(resolve, 8000); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  const enriched = cachedEnriched.map((account) => {
+    const uid = String(account.uid || '');
+    if (unusable.has(uid)) return Object.assign({}, account, { authValid: false, credits: null, creditUnlimited: false });
+    const latest = fresh.get(uid);
+    if (!latest) return account;
+    return Object.assign({}, account, {
+      credits: typeof latest.credits === 'number' && Number.isFinite(latest.credits) ? latest.credits : null,
+      creditUnlimited: latest.unlimited === true,
+      creditSegments: Array.isArray(latest.segments) ? latest.segments : [],
+    });
+  });
+  const plan = selectRotationPlanCandidate(enriched, current, { threshold: 0 });
+  return {
+    candidate: plan.candidate
+      ? Object.assign({}, plan.candidate, { creditsFresh: fresh.has(String(plan.candidate.uid || '')) })
+      : null,
+    reason: plan.reason,
+    refreshed: fresh.size,
+    total: accounts.length,
+  };
+}
+
 async function listDailyUsage(accounts, date = todayStr()) {
   const list = Array.isArray(accounts) ? accounts : [];
   if (!list.length) return {};
@@ -15032,7 +15131,7 @@ function handleApi(req, res) {
       });
   }
 
-  // 智能轮换候选：只基于本地积分缓存计算，不切换账号、不发送任何消息。
+  // 耗尽重续候选：只基于本地积分缓存计算，不切换账号、不发送任何消息。
   if (req.method === 'GET' && p === '/api/accounts/rotation-plan') {
     try {
       const accounts = listAccountsWithRuntimeTokenCache();
@@ -15059,6 +15158,32 @@ function handleApi(req, res) {
       log('[rotation-plan] 计算轮换候选失败: ' + redactDiagnosticText(error && error.message || error, 300));
       return json(res, 500, { ok: false, error: '计算轮换候选失败' });
     }
+  }
+
+  // 会话中途积分耗尽：刷新其他账号积分并选出余额最多的账号（阈值 0，无限额度优先）。
+  // 不切换账号、不发送任何消息，真正的切换由渲染进程带着待续跑会话再调用 /api/switch。
+  if (req.method === 'POST' && p === '/api/accounts/quota-rotation-candidate') {
+    return readBody(req).then(async (body) => {
+      const current = currentAccount();
+      const currentUid = String(current && current.uid || '').trim();
+      const requestedUid = String((body && body.currentUid) || '').trim();
+      if (!currentUid) return json(res, 409, { ok: false, error: '当前账号尚未就绪' });
+      if (requestedUid && requestedUid !== currentUid) return json(res, 409, { ok: false, error: '当前账号已发生变化' });
+      try {
+        const result = await computeQuotaRotationCandidate(currentUid);
+        log('[quota-rotation] 候选计算 refreshed=' + result.refreshed + '/' + result.total + ' reason=' + result.reason);
+        return json(res, 200, {
+          ok: true,
+          candidate: result.candidate,
+          reason: result.reason,
+          refreshed: result.refreshed,
+          total: result.total,
+        });
+      } catch (error) {
+        log('[quota-rotation] 计算轮换候选失败: ' + redactDiagnosticText(error && error.message || error, 300));
+        return json(res, 500, { ok: false, error: '计算积分轮换候选失败' });
+      }
+    });
   }
 
   // 查询指定账号的剩余积分（v2 全量资源 Account 汇总）
@@ -17672,6 +17797,24 @@ function handleApi(req, res) {
           }
         }
         if (sessionAccountAmbiguous(sourceUid)) currentConversationId = '';
+        // 积分耗尽自动轮换：请求方指定「因积分耗尽停止的会话」，切换后需要把它同步到
+        // 新账号并自动发送继续执行。只接受确实属于源账号且目标账号不同的会话。
+        let resumeSessionId = isValidSessionId(String(body.resumeSessionId || '').trim())
+          ? String(body.resumeSessionId).trim() : '';
+        const resumeKind = String(body.resumeKind || 'quota-exhausted').slice(0, 40) || 'quota-exhausted';
+        if (resumeSessionId && (!sourceUid || sourceUid === uid || sessionAccountAmbiguous(sourceUid))) {
+          resumeSessionId = '';
+        }
+        if (resumeSessionId) {
+          const resumeRows = await sqliteQuery(
+            'SELECT id, user_id FROM sessions WHERE id = ? AND deleted_at IS NULL LIMIT 1;',
+            [resumeSessionId]
+          );
+          if (!resumeRows.length || String(resumeRows[0].user_id || '') !== sourceUid) {
+            log(`[switch] 丢弃不属于源账号的待续跑会话 source=${sourceUid} session=${resumeSessionId}`);
+            resumeSessionId = '';
+          }
+        }
         if (sourceUid !== uid) await preserveAccountSwitchTheme(uid);
         const acct = await switchAccountForProfile(uid);
         const sharedPoolMigration = acct.sharedPoolMigration || null;
@@ -17761,13 +17904,55 @@ function handleApi(req, res) {
         // open conversation into copying. Use the planner's exact selection rule.
         const autoCopyOpenSessionId = currentConversationRow && isAutoCopySessionSelected(sourceRules, currentConversationRow)
           ? currentConversationId : '';
-        const autoCopyJob = !sharedPool.enabled && shouldStartAutoCopyJob(sourceRules, hasPendingAutoCopyTo(sourceUid))
+        // 积分耗尽待续跑：共享池直接转移归属；普通模式即使没有任何自动同步规则，
+        // 也强制把该会话作为 openSessionId 交给复制任务同步到新账号。
+        let quotaResume = null;
+        if (resumeSessionId) {
+          try {
+            if (sharedPool.enabled) {
+              quotaResume = quotaResumeStore.create({
+                kind: resumeKind,
+                sourceUid,
+                targetUid: String(acct.uid || uid),
+                targetName: acct.nickname || '',
+                sessionId: resumeSessionId,
+                status: sharedPoolMigrationError ? 'pending-sync' : 'ready',
+                targetSessionId: sharedPoolMigrationError ? '' : resumeSessionId,
+              });
+              if (sharedPoolMigrationError) {
+                quotaResumeStore.fail(quotaResume.id, '共享会话池迁移失败：' + sharedPoolMigrationError);
+              }
+            } else {
+              quotaResume = quotaResumeStore.create({
+                kind: resumeKind,
+                sourceUid,
+                targetUid: String(acct.uid || uid),
+                targetName: acct.nickname || '',
+                sessionId: resumeSessionId,
+                status: 'pending-sync',
+              });
+            }
+          } catch (error) {
+            quotaResume = null;
+            log('[quota-resume] 创建待续跑记录失败: ' + error.message);
+          }
+        }
+        const autoCopyJob = !sharedPool.enabled && (shouldStartAutoCopyJob(sourceRules, hasPendingAutoCopyTo(sourceUid)) || !!resumeSessionId)
           ? startAutoCopyJob(sourceUid, uid, [], {
             sourceName: sourceAccount.nickname || '',
             targetName: acct.nickname || '',
-            openSessionId: autoCopyOpenSessionId,
+            openSessionId: resumeSessionId || autoCopyOpenSessionId,
+            quotaResumeId: quotaResume ? quotaResume.id : '',
           })
           : null;
+        if (quotaResume && quotaResume.status === 'pending-sync' && !sharedPool.enabled) {
+          if (autoCopyJob) {
+            quotaResumeStore.attachJob(quotaResume.id, autoCopyJob.id);
+          } else {
+            quotaResumeStore.fail(quotaResume.id, '会话同步任务未能启动');
+          }
+        }
+        const quotaResumeCurrent = quotaResume ? quotaResumeStore.get() : null;
         const responsePayload = {
           ok: true,
           uid: acct.uid,
@@ -17778,6 +17963,13 @@ function handleApi(req, res) {
             ? { enabled: true, migrated: sharedPoolMigration, error: sharedPoolMigrationError }
             : { enabled: false },
           openSessionId: sharedPool.enabled ? currentConversationId : '',
+          quotaResume: quotaResumeCurrent ? {
+            id: quotaResumeCurrent.id,
+            status: quotaResumeCurrent.status,
+            sessionId: quotaResumeCurrent.sessionId,
+            targetSessionId: quotaResumeCurrent.targetSessionId || '',
+            error: quotaResumeCurrent.error || '',
+          } : null,
           automationSync,
           officialAutomationSync,
           coldSwitched,
@@ -17804,9 +17996,53 @@ function handleApi(req, res) {
     });
   }
 
+  // 积分耗尽自动续跑：渲染进程（切换/冷重启后）轮询待办记录；发送前原子标记 sending，
+  // 发送完成/失败回写，避免重载或并发重复发送「继续执行」。
+  if (req.method === 'GET' && p === '/api/quota-resume') {
+    try {
+      let record = quotaResumeStore.get();
+      const full = quotaResumeStore.current();
+      if (record && record.status === 'pending-sync' && full) {
+        const jobId = String(full.jobId || '');
+        const age = Date.now() - Number(full.createdAt || 0);
+        if ((jobId && !autoCopyJobs.has(jobId)) || (!jobId && age > 15000)) {
+          const marked = quotaResumeStore.fail(record.id, '会话同步任务已中断');
+          record = marked && marked.record ? marked.record : quotaResumeStore.get();
+        }
+      }
+      return json(res, 200, { ok: true, record: publicQuotaResumeRecord(record) });
+    } catch (error) {
+      log('[quota-resume] 读取待续跑记录失败: ' + (error && error.message || error));
+      return json(res, 500, { ok: false, error: '读取自动续跑记录失败' });
+    }
+  }
+
+  if (req.method === 'POST' && p === '/api/quota-resume/mark-sending') {
+    return readBody(req).then((body) => {
+      const id = String(body && body.id || '').trim();
+      const uid = String((currentAccount() || {}).uid || '').trim();
+      const result = quotaResumeStore.markSending(id, uid);
+      if (!result.ok) return json(res, 409, { ok: false, error: result.error || '当前不可发送' });
+      log('[quota-resume] 开始发送继续执行');
+      return json(res, 200, { ok: true, record: result.record });
+    });
+  }
+
+  if (req.method === 'POST' && p === '/api/quota-resume/complete') {
+    return readBody(req).then((body) => {
+      const id = String(body && body.id || '').trim();
+      const status = String(body && body.status || '').trim();
+      const error = String(body && body.error || '').trim();
+      const result = quotaResumeStore.complete(id, status, error);
+      if (!result.ok) return json(res, 409, { ok: false, error: result.error || '无法完成自动续跑' });
+      log('[quota-resume] 自动续跑结束 status=' + status +
+        (status === 'failed' ? ' error=' + redactDiagnosticText(error || '未知原因', 120) : ''));
+      return json(res, 200, { ok: true, record: result.record });
+    });
+  }
+
   return json(res, 404, { ok: false, error: 'not found' });
 }
-
 
 // ===== 电脑休眠控制（三模式：allow/keep/until-done + 显示器开关 + 立即休眠）=====
 // mode: 'allow' 允许电脑休眠（默认）| 'keep' 持续禁止休眠 | 'until-done' 所有任务结束后允许休眠

@@ -6,7 +6,7 @@ WorkBuddy / CodeBuddy 桌面端增强助手修复更新分支，一套运行时�
 
 - 项目仓库：发布时在包根写入 `update-repo.txt`（内容 `owner/name`）；未配置则不检查更新、也不显示仓库入口
 - 上游状态：源自社区修复分支，上游长期更新缓慢；本仓库为独立分支，长期维护、按 bug 快速出修复版
-- 当前版本：`5.2.3`（`DAEMON_BUILD_ID = release-5.2.3-publish-audit`）
+- 当前版本：`5.2.4`（`DAEMON_BUILD_ID = release-5.2.4-exhaustion-resume`）
 - 产品矩阵（`scripts/profiles.js` 的 `BUILD_PRODUCTS`，四项固定）：`workbuddy-cn` → WorkDaddy、`workbuddy-ai` → WorkDaddy AI、`codebuddy-cn` → CodeDaddy CN、`codebuddy-intl` → CodeDaddy
 - 源码目录：`scripts/`（纯 Node.js / 浏览器 JavaScript，无构建期打包）
 - 平台：Windows 10/11（当前维护重点）；macOS / Linux 脚本保留
@@ -28,6 +28,7 @@ WorkBuddy / CodeBuddy 桌面端增强助手修复更新分支，一套运行时�
 - 低负载模式：手动开启后停用毛玻璃、注入层动画与视频壁纸，并降低后台轮询频率
 - 面板性能：侧边栏分组接口 15 秒缓存，写操作立即失效，页面隐藏时暂停轮询
 - 账号与会话：所有账号共用一套会话，切换只转移归属；积分低于 100 时任务完成自动切到积分最高账号
+- 耗尽重续：会话运行中因当前账号积分耗尽停止时，自动刷新各账号积分并切换到余额最多的账号，同步该会话后自动发送「继续执行」衔接任务；模型用量上限与限流不误触发
 - 会话工具：跨账号复制与迁移、自动同步、Fork、全局搜索、置顶同步、导入导出
 - 客户端全盘发现，支持非系统盘与新电脑，可一键恢复丢失的调试端口
 - Windows 自动检查更新，按安装形态匹配包型并校验 SHA-256
@@ -78,7 +79,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-powershell.ps1
 powershell -File scripts/build-windows-native.ps1
 
 # 四个产品全量构建（需要 Git Bash、Inno Setup 6、Python、Go）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.3
+powershell -File scripts/build-win-release.ps1 -Version 5.2.4
 
 # 只打一个产品的便携包（不清理 release/，避免删掉其它产品的产物）
 WORKDADDY_BUILD_PROFILE=codedaddycn bash scripts/build-win-zip.sh
@@ -101,7 +102,7 @@ node scripts/check-test-inventory.js
 node --test --test-timeout=120000 scripts/test/*.test.js
 ```
 
-当前基线：**264 项测试 / 30 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖；`check-test-inventory.js` 会直接拦下这类孤岛测试。
+当前基线：**273 项测试 / 31 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖；`check-test-inventory.js` 会直接拦下这类孤岛测试。
 
 推送前可在本地启用同一套门禁，测试不通过会直接中止 `git push`：
 
