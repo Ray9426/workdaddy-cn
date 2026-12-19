@@ -68,7 +68,10 @@ async function selectAutomationModel({ model, conversationId, accountUid }) {
     // callers may omit the custom-local prefix; resolve that only as a fallback.
     const target = available.find((item) => item.option.id === model) ||
       (!model.startsWith('custom-local:') && available.find((item) => item.option.id === 'custom-local:' + model));
-    if (!target) throw new Error('未知模型 ID；请从 WorkBuddy 模型列表选择有效 ID');
+    if (!target) {
+      const names = available.map((item) => item.option.id).filter(Boolean);
+      throw new Error('未知模型 ID：' + model + (names.length ? '；当前可用：' + names.slice(0, 40).join('、') : '；请从 WorkBuddy 模型列表选择有效 ID'));
+    }
     if (target.option.disabled) throw new Error('指定模型当前不可用');
     if (!previousModel) throw new Error('无法确认当前模型');
     model = target.option.id;

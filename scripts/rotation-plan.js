@@ -96,7 +96,11 @@ function selectRotationCandidate(accounts, currentUid, options) {
   if (!list.length) return { candidate: null, reason: 'no-accounts' };
   const eligible = list.filter((account) => isEligible(account, current, settings));
   if (!eligible.length) return { candidate: null, reason: 'no-eligible-account' };
-  const best = eligible.slice().sort((a, b) => compareAccounts(a, b, now))[0];
+  // 限额模型耗尽时优先避开同一模型已被记录限额的账号；若全部候选都被避让，
+  // 回退到完整候选池（换到仍有积分的账号后仍可能继续），不阻断续跑。
+  const preferred = eligible.filter((account) => account.modelLimited !== true);
+  const pool = preferred.length ? preferred : eligible;
+  const best = pool.slice().sort((a, b) => compareAccounts(a, b, now))[0];
   return {
     candidate: {
       uid: String(best.uid || ''),
@@ -104,8 +108,10 @@ function selectRotationCandidate(accounts, currentUid, options) {
       credits: finiteNumber(best.credits),
       unlimited: isUnlimited(best),
       expiresAt: nearestCreditExpiry(best.creditSegments || best.segments),
+      modelLimited: best.modelLimited === true,
     },
     reason: 'selected',
+    modelLimitedExcluded: eligible.length - preferred.length,
   };
 }
 

@@ -1,8 +1,9 @@
 {
   "schemaVersion": 1,
   "id": "buddy-fuel-station-close-on-account-switch",
-  "revision": 3,
+  "revision": 4,
   "upgradeFromContentHashes": [
+    "1db975d046030fac0e55f6fa822cfcf26c1347bb013fea2c7602417543f613e3",
     "7409d4d92618b59326e56629f4d9ba804ae30a4e36d7d5ed156042b9a3a744bd",
     "9c47a98a2fd9e50263290126ea3702df05d690f950b097a4a61871b6cd7bce77"
   ],
@@ -149,6 +150,11 @@
                 },
                 {
                   "kind": "css",
+                  "value": "button.wb-slot--closable-close[data-track-id=\"pc_fusion_carousel_close\"]",
+                  "visible": true
+                },
+                {
+                  "kind": "css",
                   "value": "button.claw-welcome-activity-card__close",
                   "visible": true
                 },
@@ -166,6 +172,11 @@
                 {
                   "kind": "css",
                   "value": "button.activity-bubble__close",
+                  "visible": true
+                },
+                {
+                  "kind": "css",
+                  "value": "button.wb-slot--closable-close[data-track-id=\"pc_fusion_carousel_close\"]",
                   "visible": true
                 },
                 {

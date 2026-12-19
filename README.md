@@ -17,7 +17,7 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 
 **来源（不是原创）**：WorkDaddy 原项目仓库已不可用，源码由社区从本机安装版 **1.2.23** 完整重建；本仓在其社区重建版本上接手，独立维护、发现即修、按 bug 出修复版。版权与许可沿用 AGPL-3.0-or-later，原始版权声明见 `LICENSE`，每一版改了什么记在 `NOTICE`。
 
-- 当前版本：`5.2.4`（`DAEMON_BUILD_ID = release-5.2.4-exhaustion-resume`）
+- 当前版本：`5.2.6`（`DAEMON_BUILD_ID = release-5.2.6-automation-fix`）
 - 技术栈：纯 Node.js + 浏览器 JavaScript，无构建期打包，运行时只依赖 `ws`
 - 平台：Windows 10/11 x64（当前维护重点；macOS / Linux 脚本保留）
 
@@ -34,12 +34,14 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 
 ### 耗尽重续
 
-会话运行中因当前账号积分耗尽而停止时，自动接上，不用人守着：
+会话运行中因当前账号积分耗尽、或当前模型限额耗尽而停止时，自动接上，不用人守着：
 
-- **积分耗尽自动换号** —— 刷新各账号真实积分，切到余额最多的账号（不限量优先）
+- **两类耗尽都换号** —— 积分/账号额度耗尽（14001、14012、14013、14014、14018、14019、14022、14023、11145）与模型限额耗尽（6003、6004、6007、6008、14024）都会切换账号并续跑；刷新各账号真实积分，切到余额最多的账号（不限量优先）
+- **限额模型避让** —— 模型限额耗尽时优先选同一模型未被记录限额的账号，全部被避让时仍回退完整候选池，不阻断续跑
 - **同步会话后自动续跑** —— 把该会话同步到新账号（共享池迁移 / 普通模式强制复制），客户端冷重启或页面重载后自动打开目标会话并发送「继续执行」
 - **不重复发送** —— 待续跑记录持久化在 `%APPDATA%\WorkDaddy\quota-resume.json`，发送前原子领取状态，重载或并发监测不会发两次；发送未确认不重试；输入框已有草稿不覆盖
-- **不误触发** —— 模型用量上限与限流不当作积分耗尽
+- **不误触发** —— 请求频率限流（6000 / 纯 429）只记频率限制，不当作耗尽去换号
+- **错误码对齐 WorkBuddy 5.13.2** —— 6000 = 请求频率限流、6003/6004/6007/6008/14024 = 模型用量限额；面板「模型限制」标签与预计恢复/解封时间按新语义显示
 
 ### 多账号与会话
 
@@ -74,6 +76,12 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 
 ### 界面与运行时
 
+- **WorkBuddy 5.13.2 适配** —— 会话点击 handler 改为按新标记组识别，打开/复制后的会话激活恢复可靠；侧栏选中会话读取 `data-selected="true"`；工作区绑定从编辑器 store 读取 `draft.selections.cwd`
+- **切号自动化发送误报「账号已变化」** —— 切号写入登录位后立即失效当前账号缓存，自动化切号后的 `session.create` / `session.wait` 不再读到上一账号而中断发送
+- **自动化选择模型瞬时失败** —— 遇到页面导航导致的 `Promise was collected` 等 CDP 错误自动重试；未知模型报错会列出当前可用模型 ID（5.13.2 已移除 hy3）
+- **5.13.2 首页运营弹窗漏关** —— 内置「页面就绪后自动关闭首页弹窗」模板升到 revision 4，补上 5.13.2 头像上方三合一运营位的关闭按钮
+- **模型限频与用量写反** —— 5.13.2 里 6000 是频率限流、6004 等是模型用量限额，旧代码记反导致限额模型不续跑、频率限制被当耗尽
+- **模型限额不触发续跑** —— 限额模型耗尽现在同样走换号 + 同步会话 + 自动发送继续指令
 - **CodeDaddy 切号后右上角仍是旧账号** —— 切号后刷新所有 `workbench.html`
 - **CodeDaddy 滚动条与 WorkDaddy 不一致** —— 统一为 6px 圆角、悬停显色
 - **低负载模式开关报 `ReferenceError`** —— 改为按 DOM 查询控件，状态正常落盘
@@ -100,7 +108,7 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 
 ### Windows 便携版
 
-从 [Releases 页](https://github.com/Ray9426/workdaddy-cn/releases) 下载最新版本（当前 **v5.2.4**）的 `WorkDaddy-Portable-5.2.4.zip`，解压到任意目录：
+从 [Releases 页](https://github.com/Ray9426/workdaddy-cn/releases) 下载最新版本（当前 **v5.2.6**）的 `WorkDaddy-Portable-5.2.6.zip`，解压到任意目录：
 
 1. 先退出 WorkBuddy 客户端与旧版 WorkDaddy（运行目录里的 `Stop-WorkDaddy.cmd`）
 2. 解压覆盖到程序目录（首次安装则解压到新目录即可）
@@ -116,10 +124,10 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 
 1. 打开 WorkDaddy 账号面板，确认「**耗尽重续**」开关已开启（沿用原「智能轮换」的开关状态）
 2. 保持 WorkBuddy 客户端正常运行，让任务继续跑
-3. 当前账号积分耗尽导致会话停止时，WorkDaddy 会自动刷积分、切到余额最多的账号、同步会话，并在客户端重启或页面重载后自动发送继续指令
+3. 当前账号积分耗尽或当前模型限额耗尽导致会话停止时，WorkDaddy 会自动刷积分、切到可用且余额最多的账号、同步会话，并在客户端重启或页面重载后自动发送继续指令
 4. 面板会提示续跑结果；待续跑记录保存在 `%APPDATA%\WorkDaddy\quota-resume.json`
 
-> 模型用量上限与限流不会触发换号；输入框已有草稿时不会覆盖。
+> 请求频率限流（6000 / 纯 429）不会触发换号；积分耗尽与模型限额耗尽都会换号续跑；输入框已有草稿时不会覆盖。
 
 ---
 
@@ -142,7 +150,7 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 | 更新源 | 只认 `WBSWITCH_UPDATE_REPO` / 包根 `update-repo.txt`，未配置不查更新 | 写死上游仓库 |
 | 账号登录位 | 适配 WorkBuddy 5.13 双登录位，切号 / 删号 / 退出成对处理 | 只处理单处 |
 | 会话与注入 | 兼容版本化安装、按 `space_id` 分组、修复会话库误判 | — |
-| 耗尽重续 | 有（积分耗尽自动切余额最多账号并续跑） | 无 |
+| 耗尽重续 | 有（积分耗尽与限额模型耗尽都自动切号并续跑） | 无 |
 | 发布策略 | push / PR 只做校验，发布作业手动触发，包根带 `update-repo.txt` | push master 自动发版 |
 
 ---
@@ -166,14 +174,14 @@ node scripts/check-release-config.js
 node --test --test-timeout=120000 scripts/test/*.test.js
 
 # 四个产品全量构建（需要 Git Bash、Inno Setup 6、Python、Go）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.4
+powershell -File scripts/build-win-release.ps1 -Version 5.2.6
 
 # 只打一个产品的便携包（不清理 release/，避免删掉其它产品的产物）
 WORKDADDY_BUILD_PROFILE=codedaddycn bash scripts/build-win-zip.sh
 ```
 
 - `scripts/` 是唯一改动面；`release/` 是产物目录，不要直接改里面的脚本当作修复
-- 测试文件（`scripts/test/*.test.js`）纳入版本控制；当前基线：**273 项测试 / 31 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖，`check-test-inventory.js` 会直接拦下
+- 测试文件（`scripts/test/*.test.js`）纳入版本控制；当前基线：**280 项测试 / 32 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖，`check-test-inventory.js` 会直接拦下
 - 推送任意分支或 PR：只做源码语法、版本一致性、构建矩阵、测试清单、PowerShell 解析、全部单元测试与 Go 启动器测试，不发布
 - GitHub Release 通过手动运行 `Windows Release` 工作流触发；当前对外发布只含 WorkBuddy 国内版便携包与 `SHA256SUMS.txt`
 - 版本号三处同步：`scripts/daemon.js` 的 `DAEMON_VERSION` + `DAEMON_BUILD_ID`、本 README 的当前版本行与构建示例、`scripts/check-release-config.js` 校验

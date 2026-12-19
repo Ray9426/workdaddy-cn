@@ -5,9 +5,22 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const vm = require('node:vm');
 
 const { createQuotaResumeStore } = require('../quota-resume.js');
 const { selectRotationCandidate } = require('../rotation-plan.js');
+const limitCodes = require('../model-limit-codes.js');
+
+function loadAutoContinueHelpers() {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'inject.js'), 'utf8').replace(/\r\n/g, '\n');
+  const start = source.indexOf('// WorkBuddy 5.13.2 error-code semantics');
+  const end = source.indexOf('// Cap statistics have their own read-only subscription.', start);
+  assert.ok(start > 0 && end > start, 'normalizeAutoContinueError 源码切片失败');
+  const sandbox = {};
+  vm.createContext(sandbox);
+  vm.runInContext(source.slice(start, end), sandbox, { filename: 'inject-quota-codes.js' });
+  return sandbox;
+}
 
 function tempStore(t, options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-quota-resume-'));
@@ -127,6 +140,109 @@ test('积分轮换候选：阈值 0 时选择余额最多的账号（无限额�
   assert.equal(selectRotationCandidate(withUnlimited, 'cur', { threshold: 0 }).candidate.uid, 'unl');
   // 0 积分账号不满足 > 0，不会被选中
   assert.equal(selectRotationCandidate([accounts[0], { uid: 'zero', credits: 0 }], 'cur', { threshold: 0 }).candidate, null);
+});
+
+test('5.13.2 错误码：6000 频率限流不换号，模型限额码与积分/额度码都判定为耗尽', () => {
+  const helpers = loadAutoContinueHelpers();
+  const normalize = helpers.normalizeAutoContinueError;
+  const kind = helpers.autoContinueExhaustionKind;
+
+  const rate = normalize({ code: 429, message: '请求过于频繁，请稍候再发送', terminal: { bizCode: 6000 } });
+  assert.equal(rate.code, 6000);
+  assert.equal(rate.rateLimited, true);
+  assert.equal(rate.usageLimited, false);
+  assert.equal(rate.quotaExhausted, false);
+  assert.equal(kind(rate), '');
+
+  for (const code of [6003, 6004, 6007, 6008, 14024]) {
+    const hit = normalize({
+      code: 429, message: '当前模型用量已达今日上限，请切换模型或稍后重试。',
+      requestModelId: 'hy3', terminal: { bizCode: code },
+    });
+    assert.equal(hit.code, code);
+    assert.equal(hit.usageLimited, true, String(code));
+    assert.equal(hit.quotaExhausted, false, String(code));
+    assert.equal(hit.rateLimited, false, String(code));
+    assert.equal(hit.requestModelId, 'hy3');
+    assert.equal(kind(hit), 'model-usage-limited', String(code));
+  }
+  for (const code of [14001, 14012, 14013, 14014, 14018, 14019, 14022, 14023, 11145]) {
+    const hit = normalize({ code: 429, message: '积分已用完', terminal: { bizCode: code } });
+    assert.equal(hit.code, code);
+    assert.equal(hit.quotaExhausted, true, String(code));
+    assert.equal(hit.usageLimited, false, String(code));
+    assert.equal(hit.rateLimited, false, String(code));
+    assert.equal(kind(hit), 'quota-exhausted', String(code));
+  }
+  // 纯 429 仍按频率限流处理，不会被误当成耗尽去换号
+  const generic429 = normalize({ code: 429, message: 'Too Many Requests' });
+  assert.equal(generic429.rateLimited, true);
+  assert.equal(kind(generic429), '');
+  // 没有业务码时按官方文案兜底
+  assert.equal(normalize({ code: 429, message: '当前模型用量已达今日上限，请切换模型或稍后重试。' }).usageLimited, true);
+  assert.equal(normalize({ code: 429, message: '积分已用完' }).quotaExhausted, true);
+  assert.equal(normalize({ code: 429, message: '该模型已到达使用限额，请切换其他模型或联系企业管理员调整额度。' }).usageLimited, true);
+  // 常量与 daemon 侧共享模块保持一致
+  const inject = fs.readFileSync(path.join(__dirname, '..', 'inject.js'), 'utf8').replace(/\r\n/g, '\n');
+  const setBlock = inject.match(/var AUTO_CONTINUE_MODEL_LIMIT_CODES = \{([^}]+)\};/);
+  assert.ok(setBlock, 'AUTO_CONTINUE_MODEL_LIMIT_CODES 必须存在');
+  const injectCodes = (setBlock[1].match(/\d+/g) || []).map(Number).sort((a, b) => a - b);
+  assert.deepEqual(injectCodes, [...limitCodes.MODEL_RATE_LIMIT_REASON_CODES].sort((a, b) => a - b));
+});
+
+test('5.13.2 限额模型耗尽续跑：观察者/两种监控/轮换都放行，并带 modelId 与 resumeKind', () => {
+  const inject = fs.readFileSync(path.join(__dirname, '..', 'inject.js'), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(inject, /function autoContinueExhaustionKind\(snapshot\)/);
+  assert.match(inject, /if \(!autoContinueExhaustionKind\(snapshot\)\) return;/);
+  assert.match(inject, /if \(\(normalized\.quotaExhausted \|\| normalized\.usageLimited\) && !normalized\.rateLimited &&/);
+  assert.match(inject, /kind: normalized\.usageLimited \? 'model-usage-limited' : 'quota-exhausted'/);
+  assert.match(inject, /limitType: normalized\.usageLimited \? 'usage' : \(normalized\.rateLimited \? 'frequency' : ''\)/);
+  assert.match(inject, /if \(!AUTO_CONTINUE_MODEL_LIMIT_CODES\[code\]\) return;/);
+  assert.match(inject, /var candidateBody = \{ currentUid: uid \};/);
+  assert.match(inject, /if \(limitModelId\) candidateBody\.modelId = limitModelId;/);
+  assert.match(inject, /resumeKind: exhaustedKind/);
+  assert.match(inject, /function quotaResumeKindLabel\(kind\)/);
+  assert.match(inject, /'当前模型已用完限额，正在选择可用账号…'/);
+  // 语义修正：频率/用量不能再按旧版写反
+  assert.match(inject, /function modelLimitIsFrequency\(record\)/);
+  assert.match(inject, /return code === 6000;/);
+
+  const daemon = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(daemon, /computeQuotaRotationCandidate\(currentUid, \{ modelId: requestedModelId \}\)/);
+  assert.match(daemon, /CREDIT_USAGE_STORE\.listModelRateLimits\(accounts\.map\(\(account\) => account\.uid\), Date\.now\(\)\)/);
+  assert.match(daemon, /if \(hit\) account\.modelLimited = true;/);
+  assert.match(daemon, /isSupportedModelRateLimitCode\(reasonCode\)/);
+});
+
+test('限额模型候选避让：同一模型已限额的账号让位，全部避让时回退完整候选池', () => {
+  const accounts = [
+    { uid: 'cur', credits: 0 },
+    { uid: 'model-blocked', credits: 90, modelLimited: true },
+    { uid: 'backup', credits: 40 },
+  ];
+  const plan = selectRotationCandidate(accounts, 'cur', { threshold: 0 });
+  assert.equal(plan.candidate.uid, 'backup');
+  assert.equal(plan.candidate.modelLimited, false);
+  assert.equal(plan.modelLimitedExcluded, 1);
+
+  const allBlocked = selectRotationCandidate([
+    { uid: 'cur', credits: 0 },
+    { uid: 'blocked', credits: 90, modelLimited: true },
+  ], 'cur', { threshold: 0 });
+  assert.equal(allBlocked.candidate.uid, 'blocked');
+  assert.equal(allBlocked.candidate.modelLimited, true);
+  assert.equal(allBlocked.modelLimitedExcluded, 1);
+});
+
+test('限额模型待续跑记录保留 kind，重启后可读回', (t) => {
+  const ctx = tempStore(t);
+  const created = ctx.store.create({
+    sourceUid: 'a', targetUid: 'b', targetName: 'B', sessionId: 's-1', status: 'ready',
+    targetSessionId: 's-1', kind: 'model-usage-limited',
+  });
+  assert.equal(created.kind, 'model-usage-limited');
+  assert.equal(ctx.store.get().kind, 'model-usage-limited');
+  assert.equal(ctx.reopen().get().kind, 'model-usage-limited');
 });
 
 test('daemon：切换接口携带 resumeSessionId 时强制同步并回写待续跑记录', () => {

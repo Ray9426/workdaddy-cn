@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { createSessionDb } = require('./session-db.js');
 const { classifyCheckinResult } = require('./checkin-result.js');
+const { isSupportedModelRateLimitCode } = require('./model-limit-codes.js');
 
 const INSERT_USAGE_SQL = `
   INSERT INTO credit_usage_records
@@ -364,7 +365,7 @@ function createCreditUsageStore(options = {}) {
     if (reset !== null && (!Number.isSafeInteger(reset) || reset < 0)) throw new Error('限流解封时间无效');
     const reason = reasonCode === null || reasonCode === undefined ? null : Number(reasonCode);
     if (reason !== null && !Number.isSafeInteger(reason)) throw new Error('限流 code 无效');
-    if (reason !== 6000 && reason !== 6004) throw new Error('不支持的模型限制 code');
+    if (reason !== null && !isSupportedModelRateLimitCode(reason)) throw new Error('不支持的模型限制 code');
     await db.run(
       `INSERT INTO model_rate_limit_records
          (profile_id, uid, model_id, model_name, reset_at, observed_at, source, reason_code)
@@ -387,7 +388,7 @@ function createCreditUsageStore(options = {}) {
     const reset = Number(resetAt);
     if (!Number.isSafeInteger(reset) || reset < 0) throw new Error('限流解封时间无效');
     const reason = reasonCode === null || reasonCode === undefined ? 6004 : Number(reasonCode);
-    if (reason !== 6000 && reason !== 6004) throw new Error('限流 code 无效');
+    if (!isSupportedModelRateLimitCode(reason)) throw new Error('限流 code 无效');
     const timestamp = Number(now === undefined ? Date.now() : now);
     if (!Number.isSafeInteger(timestamp) || timestamp < 0) throw new Error('限流查询时间无效');
     const rows = await db.all(

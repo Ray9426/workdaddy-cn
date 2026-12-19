@@ -221,6 +221,7 @@ const { fetchUsageSinceAnchor, startOfLocalDay } = require('./credit-request-usa
 const { createCreditHistorySync, historyRange } = require('./credit-history-sync.js');
 const { createCreditUsageStore } = require('./credit-usage-store.js');
 const { createCodeBuddyRateLimitLogWatcher, RATE_LIMIT_REASON_CODE } = require('./codebuddy-rate-limit-log.js');
+const { isSupportedModelRateLimitCode, MODEL_RATE_LIMIT_REASON_CODES } = require('./model-limit-codes.js');
 const { scanTokenStatsCached, tokenStatsCacheReady } = require('./token-stats.js');
 const { classifyCheckinResult, checkinEndpointsForToken, resolveCheckinIdentity } = require('./checkin-result.js');
 const {
@@ -630,8 +631,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // #507: explicit cleanup of old Windows client temp files, only before a verified cold launch.
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
-const DAEMON_VERSION = '5.2.4';
-const DAEMON_BUILD_ID = 'release-5.2.4-exhaustion-resume';
+const DAEMON_VERSION = '5.2.6';
+const DAEMON_BUILD_ID = 'release-5.2.6-automation-fix';
 // 进程启动时刻：面板重启等待用它和 pid 一起判断「服务确实换了一个进程」。
 // 只比版本号会在同版本重建包（版本号不变）时永远判不出结果。
 const DAEMON_STARTED_AT = Date.now();
@@ -3420,6 +3421,7 @@ async function switchAccountForProfile(uid) {
     let result;
     try { result = await switchTo(DATA_DIR, uid, log); }
     catch (error) {
+      invalidateCurrentAccountCache();
       if (sharing && sharing.rollback) sharing.rollback();
       if (clientStopped) {
         try { await relaunchWorkBuddy(); log('[switch] 切换失败，客户端已重新拉起'); }
@@ -3427,6 +3429,9 @@ async function switchAccountForProfile(uid) {
       }
       throw error;
     }
+    // 登录位已在 switchTo 内原子替换；立即失效账号缓存，避免切号后的自动化、
+    // 巡检或页面回调在 fs.watch 去抖触发前仍读到上一个账号（5.13.2 冷切换实测）。
+    invalidateCurrentAccountCache();
     if (clientStopped) {
       try { await relaunchWorkBuddy(); log('[switch] 登录文件已写入，客户端已重新拉起'); }
       catch (error) {
@@ -3461,8 +3466,10 @@ async function switchAccountForProfile(uid) {
     throw new Error('账号备份中无 accessToken');
   }
   const result = await codeBuddyNative.replace(session);
+  invalidateCurrentAccountCache();
   if (!result || String(result.uid) !== String(session.account.uid)) throw new Error('CodeBuddy 未确认账号切换');
   const current = await syncCodeBuddyAuth();
+  invalidateCurrentAccountCache();
   if (!current || accountIdentity(current.account) !== String(uid)) throw new Error('CodeBuddy 账号复核失败');
   backupCurrent(DATA_DIR, log);
   // 登录态已切换，再把会话归属迁到新账号。存在未确认的迁移 journal 时必须先恢复，
@@ -10962,10 +10969,22 @@ async function acSendPhrase(text, options = {}) {
 }
 
 async function selectAutomationModelById(model, options) {
-  const response = await cdpSend('Runtime.evaluate', {
-    expression: '(' + selectAutomationModel.toString() + ')(' + JSON.stringify({ model, ...options }) + ')',
-    awaitPromise: true, returnByValue: true,
-  });
+  let response = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      response = await cdpSend('Runtime.evaluate', {
+        expression: '(' + selectAutomationModel.toString() + ')(' + JSON.stringify({ model, ...options }) + ')',
+        awaitPromise: true, returnByValue: true,
+      });
+      break;
+    } catch (error) {
+      const message = String(error && error.message || error || '');
+      // 页面重载/导航会让 awaitPromise 的页面 Promise 被回收（CDP 报 Promise was collected），
+      // 属于瞬时竞态；短暂等待后在新上下文里重试，仍失败再抛出。
+      if (!/Promise was collected|Execution context was destroyed|Inspected target navigated or closed/i.test(message) || attempt === 2) throw error;
+      await sleep(250);
+    }
+  }
   if (response && response.exceptionDetails) {
     const description = response.exceptionDetails.exception && response.exceptionDetails.exception.description || response.exceptionDetails.text || '未知错误';
     throw new Error('选择会话模型失败：' + String(description).split('\n')[0].slice(0, 240));
@@ -11056,6 +11075,36 @@ function automationAgentSurfaceExpression(focusComposer) {
     var activeNewTask=Array.from(document.querySelectorAll('button.conversation-list-tab-button.active,button.conversation-list-tab-button.conversation-list-tab-button-box')).some(function(el){return visible(el)&&isNewTask(el)&&(/\\bactive\\b/.test(typeof el.className==='string'?el.className:'')||el.getAttribute('aria-selected')==='true')});
     var composers=Array.from(document.querySelectorAll('[contenteditable="true"],textarea')).filter(visible);
     var composer=composers.find(function(el){return !!el.closest('.wb-home-composer')})||(activeNewTask?composers[0]:null);
+    // WorkBuddy 5.13+ 的输入框底部工作区选择器改成「分组/空间」选择器，不再在
+    // DOM/fiber 上暴露工作区 cwd；改从官方 composer store 的 draft.selections.cwd
+    // 读取当前绑定目录，并用 workspace provider 的选项还原完整显示名。
+    var storeWorkspaceCwd=null,storeWorkspaceLabel=null;
+    if(composer){
+      try{
+        var store=null,node=composer,up=0;
+        for(;node&&up<20&&!store;up++,node=node.parentElement){
+          var fk=Object.keys(node).find(function(k){return k.indexOf('__reactFiber$')===0||k.indexOf('__reactInternalInstance$')===0});
+          if(!fk)continue;
+          for(var f=node[fk],d=0;f&&d<160;d++,f=f.return){
+            var p=f.memoizedProps,s=p&&p.store;
+            if(s&&typeof s.getSnapshot==='function'&&s.api&&typeof s.api.getDraft==='function'){store=s;break}
+          }
+        }
+        if(store){
+          var draft=store.api.getDraft();
+          var wc=draft&&draft.selections&&draft.selections.cwd;
+          if(typeof wc==='string'&&wc.trim())storeWorkspaceCwd=wc.trim();
+          if(storeWorkspaceCwd&&typeof store.api.getProviders==='function'){
+            var providers=store.api.getProviders()||{};
+            var wp=providers.workspace;
+            var wopt=wp&&Array.isArray(wp.options)?wp.options.find(function(o){return o&&(String(o.cwd||'')===storeWorkspaceCwd||String(o.value||'')===storeWorkspaceCwd)}):null;
+            if(wopt)storeWorkspaceLabel=String(wopt.displayLabel||wopt.label||'').trim()||null;
+          }
+        }
+      }catch(_){}
+    }
+    if(storeWorkspaceCwd)boundWorkspaceCwd=storeWorkspaceCwd;
+    if(storeWorkspaceLabel){boundWorkspace=storeWorkspaceLabel;boundWorkspaceFull=storeWorkspaceLabel}
     var ready=!!composer&&(activeNewTask||!!composer.closest('.wb-home-composer'));
     var newTaskReady=!!composer&&activeNewTask;
     var button=null;
@@ -13872,8 +13921,9 @@ async function refreshCreditRotationAccounts(currentUid, currentResult) {
 // 会话中途积分耗尽后的轮换候选：优先并发刷新每个有效账号的真实积分（最多 8 秒），
 // 刷新失败/超时的账号回退到本地缓存；身份已过期或被网关拒绝的账号不参与选择。
 // 与日常轮换不同，这里阈值是 0：只要还有正积分就选余额最多的那个账号。
-async function computeQuotaRotationCandidate(currentUid) {
+async function computeQuotaRotationCandidate(currentUid, options = {}) {
   const current = String(currentUid || '').trim();
+  const modelId = String(options && options.modelId || '').trim().slice(0, 160);
   const accounts = listAccountsWithRuntimeTokenCache();
   const now = Date.now();
   const cachedEnriched = accounts.map((account) => {
@@ -13931,6 +13981,29 @@ async function computeQuotaRotationCandidate(currentUid) {
       creditSegments: Array.isArray(latest.segments) ? latest.segments : [],
     });
   });
+  // 模型限额耗尽带 modelId 查询时：同一模型已在其他账号记录为用量限额（非 6000 频率限流）
+  // 的账号优先避让；若所有有积分账号都被避让，选择器会回退到完整候选池，保证仍能换号。
+  if (modelId) {
+    try {
+      const limits = await CREDIT_USAGE_STORE.listModelRateLimits(accounts.map((account) => account.uid), Date.now());
+      const checkedAt = Date.now();
+      for (const account of enriched) {
+        const uid = String(account.uid || '');
+        const records = limits && Array.isArray(limits[uid]) ? limits[uid] : [];
+        const hit = records.some((record) => {
+          if (!record || String(record.modelId || '') !== modelId) return false;
+          if (Number(record.reasonCode) === 6000) return false;
+          const resetAt = Number(record.resetAt);
+          if (Number.isFinite(resetAt) && resetAt > 0) return resetAt > checkedAt;
+          const observedAt = Number(record.observedAt);
+          return !Number.isFinite(observedAt) || checkedAt - observedAt < 24 * 3600 * 1000;
+        });
+        if (hit) account.modelLimited = true;
+      }
+    } catch (error) {
+      log('[quota-rotation] 读取模型限制记录失败: ' + redactDiagnosticText(error && error.message || error, 200));
+    }
+  }
   const plan = selectRotationPlanCandidate(enriched, current, { threshold: 0 });
   return {
     candidate: plan.candidate
@@ -13939,6 +14012,8 @@ async function computeQuotaRotationCandidate(currentUid) {
     reason: plan.reason,
     refreshed: fresh.size,
     total: accounts.length,
+    modelId: modelId || null,
+    modelLimitedExcluded: plan.modelLimitedExcluded || 0,
   };
 }
 
@@ -14966,9 +15041,9 @@ function handleApi(req, res) {
           return json(res, 404, { ok: false, error: '账号不存在' });
         }
         const reasonCode = body && body.reasonCode === null ? null : Number(body && body.reasonCode);
-        if (![6000, 6004].includes(reasonCode)) {
+        if (!isSupportedModelRateLimitCode(reasonCode)) {
           log('[model-rate-limit] WARN 拒绝上报: unsupported-reason-code');
-          return json(res, 400, { ok: false, error: '仅记录模型用量限制 code 6000 和频率限制 code 6004' });
+          return json(res, 400, { ok: false, error: '仅记录模型限流 code（' + MODEL_RATE_LIMIT_REASON_CODES.join('/') + '）' });
         }
         const now = Date.now();
         const resetAt = body && body.resetAt === null ? null : Number(body && body.resetAt);
@@ -15169,15 +15244,21 @@ function handleApi(req, res) {
       const requestedUid = String((body && body.currentUid) || '').trim();
       if (!currentUid) return json(res, 409, { ok: false, error: '当前账号尚未就绪' });
       if (requestedUid && requestedUid !== currentUid) return json(res, 409, { ok: false, error: '当前账号已发生变化' });
+      const requestedModelId = String((body && body.modelId) || '').trim();
+      if (requestedModelId && !/^[^\x00-\x1F\x7F]{1,160}$/.test(requestedModelId)) {
+        return json(res, 400, { ok: false, error: '模型 ID 无效' });
+      }
       try {
-        const result = await computeQuotaRotationCandidate(currentUid);
-        log('[quota-rotation] 候选计算 refreshed=' + result.refreshed + '/' + result.total + ' reason=' + result.reason);
+        const result = await computeQuotaRotationCandidate(currentUid, { modelId: requestedModelId });
+        log('[quota-rotation] 候选计算 refreshed=' + result.refreshed + '/' + result.total + ' reason=' + result.reason +
+          (result.modelId ? ' modelLimitedExcluded=' + result.modelLimitedExcluded : ''));
         return json(res, 200, {
           ok: true,
           candidate: result.candidate,
           reason: result.reason,
           refreshed: result.refreshed,
           total: result.total,
+          modelLimitedExcluded: result.modelLimitedExcluded || 0,
         });
       } catch (error) {
         log('[quota-rotation] 计算轮换候选失败: ' + redactDiagnosticText(error && error.message || error, 300));

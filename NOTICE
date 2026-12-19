@@ -41,6 +41,31 @@ https://github.com/Ray9426/workdaddy-cn (WorkBuddy domestic edition only):
 - Added 9 regression tests for the resume state machine, candidate selection,
   switch/session-sync wiring and injection hooks (273 tests / 31 files total).
 
+Modifications made on 2026-12-19 by the maintainer of
+https://github.com/Ray9426/workdaddy-cn (WorkBuddy domestic edition only):
+- Aligned error-code semantics with WorkBuddy 5.13.2: 6000 is a request
+  frequency limit, 6003/6004/6007/6008/14024 are model usage limits, and
+  14001/14012/14013/14014/14018/14019/14022/14023/11145 are account
+  quota/credit exhaustion. Auto-resume now handles both account exhaustion and
+  model usage limit exhaustion, while pure frequency limits never rotate.
+- Model-limit rotation sends the model id so candidate selection prefers
+  accounts without an active usage-limit record for the same model, and falls
+  back to the full eligible pool instead of blocking the switch.
+- Adapted the compatibility seam to WorkBuddy 5.13.2: the conversation click
+  handler is matched by its new marker group and sidebar selection reads
+  data-selected="true".
+- Fixed model-limit labels and reset wording that were reversed, and added
+  regression tests for the new codes, rotation fallback and compat markers.
+- Fixed automation account switching on WorkBuddy 5.13.2: the current-account
+  cache is invalidated immediately after the auth switch so session.create /
+  session.wait no longer see the previous account and abort sends.
+- Retried transient CDP errors during automation model selection, made
+  unknown-model errors list the available model ids (5.13.2 removed hy3), and
+  read the bound workspace cwd from the 5.13.2 composer store.
+- Updated the built-in close-buddy-popups automation template to revision 4
+  with the 5.13.2 pc_fusion_carousel_close selector; verified all automation
+  tasks against WorkBuddy 5.13.2 (280 tests / 32 files total).
+
 This program is licensed under the GNU Affero General Public License v3.0 or
 later (AGPL-3.0-or-later). The original upstream license notice is preserved
 in LICENSE; the full GNU AGPL v3 text is in LICENSE.AGPL-3.0.txt.

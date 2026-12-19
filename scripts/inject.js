@@ -1223,7 +1223,34 @@ function classifyAutoContinueReply(snapshot) {
   return { trigger: false, reason: 'no-incomplete-evidence' };
 }
 
-var AUTO_CONTINUE_QUOTA_CODES = { 14012: true, 14014: true, 14018: true, 14019: true, 6000: true, 6004: true };
+// WorkBuddy 5.13.2 error-code semantics (renderer isQuotaExhaustedBizCode):
+//   6000                         → request frequency limit (retry later, not exhaustion)
+//   6003/6004/6007/6008/14024    → current-model usage limit (hourly/daily caps)
+//   14001/14012/14013/14014/14018/14019/14022/14023/11145 → account quota / credits / balance exhausted
+var AUTO_CONTINUE_MODEL_USAGE_CODES = { 6003: true, 6004: true, 6007: true, 6008: true, 14024: true };
+var AUTO_CONTINUE_ACCOUNT_QUOTA_CODES = {
+  14001: true, 14012: true, 14013: true, 14014: true, 14018: true, 14019: true,
+  14022: true, 14023: true, 11145: true,
+};
+var AUTO_CONTINUE_RATE_LIMIT_CODES = { 6000: true };
+// Model-limit records kept per account: frequency (6000) + model usage caps.
+var AUTO_CONTINUE_MODEL_LIMIT_CODES = { 6000: true, 6003: true, 6004: true, 6007: true, 6008: true, 14024: true };
+// Any code that means "this conversation cannot continue here" (kept as union for nonRetryable).
+var AUTO_CONTINUE_QUOTA_CODES = {
+  6000: true, 6003: true, 6004: true, 6007: true, 6008: true, 14024: true,
+  14001: true, 14012: true, 14013: true, 14014: true, 14018: true, 14019: true,
+  14022: true, 14023: true, 11145: true,
+};
+
+// Single decision point shared by the controller monitor, the multi-session monitor
+// and the persistent observer: does this snapshot mean "exhausted → rotate & resume"?
+function autoContinueExhaustionKind(snapshot) {
+  var s = snapshot || {};
+  if (s.rateLimited) return '';
+  if (s.quotaExhausted) return 'quota-exhausted';
+  if (s.usageLimited) return 'model-usage-limited';
+  return '';
+}
 
 function normalizeAutoContinueError(error) {
   if (!error || typeof error !== 'object') return null;
@@ -1237,11 +1264,20 @@ function normalizeAutoContinueError(error) {
     }
     return null;
   }
-  // Official model limits use terminal.bizCode even when the outer request
-  // reports a transport error.
-  var code = Number(terminal.bizCode) === 6000 || Number(terminal.bizCode) === 6004
-    ? Number(terminal.bizCode) : numberValue(error.code, error.bizCode, terminal.bizCode, details.code);
-  var statusCode = numberValue(error.statusCode, error.status, error.httpStatus);
+  function knownExhaustionCode(value) {
+    var n = numberValue(value);
+    if (n === null) return null;
+    return AUTO_CONTINUE_QUOTA_CODES[n] === true ? n : null;
+  }
+  // WorkBuddy 5.13.2's resolveRefusalDisplayCode maps most quota bizCodes to display
+  // code 429; the original business code only survives on terminal.bizCode / details,
+  // so prefer the first known quota/limit code before falling back to error.code.
+  var code = knownExhaustionCode(terminal.bizCode);
+  if (code === null) code = knownExhaustionCode(error.bizCode);
+  if (code === null) code = knownExhaustionCode(error.code);
+  if (code === null) code = knownExhaustionCode(details.bizCode);
+  if (code === null) code = numberValue(error.code, error.bizCode, terminal.bizCode, details.code);
+  var statusCode = numberValue(error.statusCode, error.status, error.httpStatus, error.httpStatusCode, error.status_code);
   var requestModelId = String(error.requestModelId || error.modelId || details.requestModelId || '').slice(0, 160);
   var category = String(error.category || error.type || details.category || '').slice(0, 80).toLowerCase();
   var message = String(error.message || terminal.message || details.message || '').slice(0, 240);
@@ -1250,9 +1286,20 @@ function normalizeAutoContinueError(error) {
   var resetTextSource = [terminal.details, terminal.message, error.message].filter(function (value) {
     return typeof value === 'string';
   }).map(function (value) { return value.slice(0, 4096); }).join(' ');
-  var rateLimited = code === 6004 || statusCode === 429 || /rate.?limit|频率|限流/i.test(category + ' ' + message);
-  var usageLimited = code === 6000;
-  var quotaExhausted = code === 14018 || code === 14012 || code === 14014 || code === 14019 || /quota|credit|额度|积分|余额/i.test(category + ' ' + message);
+  var textForMatch = category + ' ' + message + ' ' + (typeof terminal.details === 'string' ? terminal.details.slice(0, 512) : '');
+  var accountQuota = AUTO_CONTINUE_ACCOUNT_QUOTA_CODES[code] === true;
+  var modelUsage = AUTO_CONTINUE_MODEL_USAGE_CODES[code] === true;
+  var rateCode = AUTO_CONTINUE_RATE_LIMIT_CODES[code] === true;
+  if (!accountQuota && !modelUsage && !rateCode) {
+    if (/rate.?limit|too many requests|频率|限流|过于频繁/i.test(textForMatch)) rateCode = true;
+    else if (/模型.*(用量|次数|限额)|本小时用量|本小时次数|今日次数|今日上限|明日恢复|model.*(usage|limit|quota)/i.test(textForMatch)) modelUsage = true;
+    else if (/quota|credit|额度|积分|余额/i.test(textForMatch)) accountQuota = true;
+    else if (statusCode === 429) rateCode = true;
+  }
+  // 三类互斥：频率限流不换号；模型限额与账号积分/额度耗尽都走耗尽重续。
+  var rateLimited = rateCode;
+  var usageLimited = !rateLimited && modelUsage;
+  var quotaExhausted = !rateLimited && !modelUsage && accountQuota;
   var authFailure = statusCode === 401 || statusCode === 403 || /auth|credential|登录|认证/i.test(category + ' ' + message);
   var resetAt = null;
   var resetSource = details.resetAt || details.reset_at || terminal.resetAt || error.resetAt;
@@ -1299,9 +1346,9 @@ function createModelRateLimitObserver(options) {
       [state.error, state.warning].forEach(function (error) {
         var normalized = normalizeAutoContinueError(error);
         if (!normalized) return;
-        // 积分耗尽单独通知（即使自动续跑监控关闭也要能触发账号轮换）；模型限流/用量
-        // 上限属于模型维度限制，不当作账号积分耗尽处理。
-        if (normalized.quotaExhausted && !normalized.usageLimited && !normalized.rateLimited &&
+        // 积分耗尽与模型限额耗尽都要通知（即使自动续跑监控关闭也要能触发账号轮换）；
+        // 频率限流（6000/429 重试）不属于耗尽，不当作换号信号。
+        if ((normalized.quotaExhausted || normalized.usageLimited) && !normalized.rateLimited &&
             typeof options.onQuotaExhausted === 'function') {
           try {
             var msgState = controller.messageStore && typeof controller.messageStore.getState === 'function'
@@ -1312,17 +1359,18 @@ function createModelRateLimitObserver(options) {
               assistantId: latest && String(latest.id || latest.requestId || ''),
               code: normalized.code == null ? '' : normalized.code,
               resetAt: normalized.resetAt || 0,
+              kind: normalized.usageLimited ? 'model-usage-limited' : 'quota-exhausted',
             });
           } catch (_) {}
         }
-        if (normalized.code !== 6004 && normalized.code !== 6000) return;
+        if (!AUTO_CONTINUE_MODEL_LIMIT_CODES[normalized.code]) return;
         var modelId = normalized.requestModelId || String(state.model || state.modelId || '');
         if (!modelId) return;
         binding.latest = {
           conversationId: String(controller.conversationId || ''),
           assistantId: String(error.requestId || ''),
-          rateLimited: normalized.code === 6004,
-          limitType: normalized.code === 6000 ? 'usage' : 'frequency',
+          rateLimited: normalized.rateLimited,
+          limitType: normalized.usageLimited ? 'usage' : (normalized.rateLimited ? 'frequency' : ''),
           errorCode: normalized.code,
           errorRequestModelId: modelId,
           errorModelName: modelId,
@@ -17410,8 +17458,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function acRecordModelRateLimit(snapshot) {
       if (!snapshot) return;
       var code = Number(snapshot.errorCode);
-      if ((code !== 6000 && code !== 6004) || (code === 6004 && !snapshot.rateLimited) ||
-          (code === 6000 && snapshot.limitType !== 'usage')) return;
+      if (!AUTO_CONTINUE_MODEL_LIMIT_CODES[code]) return;
+      // 6000 是请求频率限流；6003/6004/6007/6008/14024 是模型用量限额。语义对不上时不落盘。
+      if (code === 6000 && !snapshot.rateLimited) return;
+      if (code !== 6000 && !snapshot.usageLimited) return;
       var modelId = String(snapshot.errorRequestModelId || 'unknown-model').slice(0, 160);
       var signature = [snapshot.conversationId, snapshot.assistantId, modelId, code, snapshot.errorResetAt || ''].join('|');
       if (acRateLimitRecorded[signature]) return;
@@ -17565,7 +17615,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       c.judgedMessages.add(signature);
       if (!decision.trigger) {
         acLog('controller-completed', { id: snap.assistantId, reason: decision.reason, complete: snap.complete, terminal: snap.terminal });
-        var quotaStopped = !!(snap.quotaExhausted && !snap.usageLimited && !snap.rateLimited) || decision.reason === 'quota-exhausted';
+        var quotaStopped = !!autoContinueExhaustionKind(snap) || decision.reason === 'quota-exhausted';
         if (quotaStopped) handleQuotaExhaustedSnapshot(snap, 'controller');
         else if (controllerCompleted) checkCreditRotationAfterSession();
         return;
@@ -18234,7 +18284,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       session.judgedMessages.add(signature);
       if (!decision.trigger) {
         acMultiFinishSession(session);
-        var quotaStoppedMulti = !!(snapshot.quotaExhausted && !snapshot.usageLimited && !snapshot.rateLimited) || decision.reason === 'quota-exhausted';
+        var quotaStoppedMulti = !!autoContinueExhaustionKind(snapshot) || decision.reason === 'quota-exhausted';
         if (quotaStoppedMulti) {
           handleQuotaExhaustedSnapshot(snapshot, 'multi');
         } else if (completed && !session.rotationNotified) {
@@ -19470,14 +19520,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return tag ? '<span class="wbs-checkin-slot">' + tag + '</span>' : '';
     }
 
+    // WorkBuddy 5.13.2：6000 = 请求频率限流（稍后重试）；6003/6004/6007/6008/14024 = 模型用量限额。
+    // CodeDaddy IDE 日志沿用 6004 = 频率限流（source = ide-log），按来源区分。
+    function modelLimitIsFrequency(record) {
+      var code = Number(record && record.reasonCode);
+      if (String((record && record.source) || '') === 'ide-log') return true;
+      return code === 6000;
+    }
+
     function modelLimitKind(record) {
-      return Number(record && record.reasonCode) === 6000
-        ? wbsTranslateString('用量限制', WBS_LANGUAGE)
-        : wbsTranslateString('频率限制', WBS_LANGUAGE);
+      return wbsTranslateString(modelLimitIsFrequency(record) ? '频率限制' : '用量限制', WBS_LANGUAGE);
     }
 
     function modelLimitResetLabel(record, unknown) {
-      var key = Number(record && record.reasonCode) === 6000 ? '预计恢复' : '预计解封';
+      var key = modelLimitIsFrequency(record) ? '预计解封' : '预计恢复';
       return wbsTranslateString(key + (unknown ? '：时间未知' : '：'), WBS_LANGUAGE);
     }
 
@@ -21082,9 +21138,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return acCurrentUidPromise;
     }
 
+    function quotaResumeKindLabel(kind) {
+      return kind === 'model-usage-limited' ? '模型限额' : '积分耗尽';
+    }
+
     function handleQuotaExhaustedSnapshot(snapshot, source) {
-      if (!snapshot || !snapshot.quotaExhausted) return;
-      if (snapshot.usageLimited || snapshot.rateLimited) return;
+      // 积分耗尽（quota-exhausted）与模型限额耗尽（model-usage-limited）都触发换号续跑；
+      // 频率限流（rateLimited）不属于耗尽，不换号。
+      if (!autoContinueExhaustionKind(snapshot)) return;
       if (!alive || !CAPS.accounts || !smartRotationEnabled()) return;
       var convId = String(snapshot.conversationId || '').trim();
       if (!convId) return;
@@ -21120,13 +21181,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (String((controllers[i] && controllers[i].conversationId) || '') === convId) { controller = controllers[i]; break; }
         }
         var snap = controller ? acControllerSnapshot(controller) : null;
-        if (snap && snap.quotaExhausted && !snap.usageLimited && !snap.rateLimited) {
+        if (snap && autoContinueExhaustionKind(snap)) {
           if (!snap.busy && !snap.hydrating && !snap.blocked) {
             delete quotaNoticeTimers[key];
             maybeQuotaExhaustedRotate(snap, 'observer');
             return;
           }
-        } else if (snap && !snap.quotaExhausted) {
+        } else if (snap && !snap.quotaExhausted && !snap.usageLimited) {
           delete quotaNoticeTimers[key];
           return;
         }
@@ -21138,9 +21199,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     function maybeQuotaExhaustedRotate(snapshot, source) {
       if (!alive || !CAPS.accounts || !smartRotationEnabled() || quotaRotationBusy) return;
-      if (!snapshot || !snapshot.quotaExhausted || snapshot.usageLimited || snapshot.rateLimited) return;
+      var exhaustedKind = autoContinueExhaustionKind(snapshot);
+      if (!exhaustedKind) return;
       var conversationId = String(snapshot.conversationId || '').trim();
       if (!conversationId) return;
+      var kindLabel = quotaResumeKindLabel(exhaustedKind);
       quotaRotationBusy = true;
       var release = function () { quotaRotationBusy = false; };
       quotaRotationAccountUid().then(function (uid) {
@@ -21151,26 +21214,38 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         acLog('quota-rotation-trigger', {
           source: source || '', conversationId: conversationId,
           assistantId: snapshot.assistantId || '', code: snapshot.errorCode == null ? '' : snapshot.errorCode,
+          kind: exhaustedKind,
         });
-        toast('当前账号积分已耗尽，正在选择积分余额最多的账号…', false, root);
+        toast(exhaustedKind === 'model-usage-limited'
+          ? '当前模型已用完限额，正在选择可用账号…'
+          : '当前账号积分已耗尽，正在选择积分余额最多的账号…', false, root);
+        var candidateBody = { currentUid: uid };
+        var limitModelId = String(snapshot.errorRequestModelId || snapshot.errorModelName || '').trim().slice(0, 160);
+        if (limitModelId) candidateBody.modelId = limitModelId;
+        if (snapshot.errorCode !== undefined && snapshot.errorCode !== null && snapshot.errorCode !== '') {
+          candidateBody.reasonCode = Number(snapshot.errorCode);
+        }
         return api('/api/accounts/quota-rotation-candidate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ currentUid: uid }),
+          body: JSON.stringify(candidateBody),
         }).then(function (result) {
           if (!alive) return;
           var candidate = result && result.candidate;
           if (!result || !result.ok || !candidate || !candidate.uid) {
-            acLog('quota-rotation-no-candidate', { reason: (result && result.reason) || 'none' });
-            toast('当前账号积分已耗尽，未找到有可用积分的其他账号', true, root);
+            acLog('quota-rotation-no-candidate', { reason: (result && result.reason) || 'none', kind: exhaustedKind });
+            toast(exhaustedKind === 'model-usage-limited'
+              ? '当前模型已用完限额，未找到可用账号'
+              : '当前账号积分已耗尽，未找到有可用积分的其他账号', true, root);
             return;
           }
           acLog('quota-rotation-candidate', {
             credits: candidate.credits, unlimited: !!candidate.unlimited, fresh: candidate.creditsFresh !== false,
+            kind: exhaustedKind, modelLimited: candidate.modelLimited === true,
           });
           var resumeId = conversationId || (typeof acSwitchConversationId === 'function' ? acSwitchConversationId() : '');
           if (!resumeId) {
-            toast('未定位到积分耗尽的会话，已取消自动切换', true, root);
+            toast('未定位到耗尽停止的会话，已取消自动切换', true, root);
             return;
           }
           return api('/api/switch', {
@@ -21181,7 +21256,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               reload: true,
               currentConversationId: resumeId,
               resumeSessionId: resumeId,
-              resumeKind: 'quota-exhausted',
+              resumeKind: exhaustedKind,
             }),
           }).then(function (switched) {
             if (!alive) return;
@@ -21194,8 +21269,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           // 冷切换会销毁当前渲染进程导致请求中断；页面仍存活时的失败才提示。
           // 保持 handled 标记，避免同一条耗尽错误被常驻观察者每 5 秒重复触发。
           if (!alive) return;
-          acLog('quota-rotation-failed', { err: (error && error.message) || '?' });
-          toast('积分耗尽自动轮换失败：' + ((error && error.message) || error), true, root);
+          acLog('quota-rotation-failed', { err: (error && error.message) || '?', kind: exhaustedKind });
+          toast(kindLabel + '自动轮换失败：' + ((error && error.message) || error), true, root);
         }).then(release, release);
       }).catch(function () { release(); });
     }
@@ -21212,7 +21287,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (record.status === 'failed') {
           if (!quotaResumeNotified[record.id]) {
             quotaResumeNotified[record.id] = true;
-            toast('积分耗尽自动续跑失败：' + (record.error || '未知原因'), true, root);
+            toast(quotaResumeKindLabel(record.kind) + '自动续跑失败：' + (record.error || '未知原因'), true, root);
           }
           return;
         }
@@ -21226,7 +21301,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var sessionId = String(record.targetSessionId || '').trim();
       if (!sessionId) {
         quotaResumeNotified[record.id] = true;
-        toast('积分耗尽自动续跑失败：未找到同步后的会话', true, root);
+        toast(quotaResumeKindLabel(record.kind) + '自动续跑失败：未找到同步后的会话', true, root);
         return;
       }
       quotaRotationAccountUid().then(function (uid) {
@@ -21235,6 +21310,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (uid && record.targetUid && String(uid) !== String(record.targetUid)) return;
         var run = {
           id: record.id,
+          kind: record.kind || 'quota-exhausted',
           uid: String(uid || ''),
           targetName: record.targetName || '',
           targetSessionId: sessionId,
@@ -21246,7 +21322,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           finished: false,
         };
         quotaResumeRunning = run;
-        acLog('quota-resume-start', { id: run.id, session: run.targetSessionId });
+        acLog('quota-resume-start', { id: run.id, session: run.targetSessionId, kind: run.kind });
         toast('已切换到「' + (run.targetName || '新账号') + '」，正在打开会话并继续执行…', false, root);
         quotaResumeTick(run);
       }).catch(function () {});
@@ -21348,8 +21424,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         toast('已切换账号并发送「继续执行」，任务已衔接', false, root);
         setBuildTimeout(refresh, 900);
       } else {
-        acLog('quota-resume-failed', { id: run.id, error: error || '' });
-        toast('积分耗尽自动续跑失败：' + (error || '未知原因'), true, root);
+        acLog('quota-resume-failed', { id: run.id, error: error || '', kind: run.kind || 'quota-exhausted' });
+        toast(quotaResumeKindLabel(run.kind) + '自动续跑失败：' + (error || '未知原因'), true, root);
       }
     }
 

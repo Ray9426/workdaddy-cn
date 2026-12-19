@@ -198,6 +198,7 @@
       var item = list[i] || {};
       var classes = String(item.className || '') + ' ' + String(item.childClassName || '');
       if (item.ariaSelected === true || item.ariaSelected === 'true' ||
+          item.dataSelected === true || item.dataSelected === 'true' ||
           /(^|\s)active(\s|$)/.test(classes) || /_selected_/.test(classes)) {
         var id = String(item.conversationId || '').trim();
         if (id) return id;
@@ -209,13 +210,16 @@
   function getModernSelectedConversationId(doc) {
     if (!doc || typeof doc.querySelectorAll !== 'function') return null;
     try {
-      var nodes = doc.querySelectorAll('.conversation-item[data-conversation-id]');
+      // WorkBuddy 5.13.2 sidebar cards are .cb-agent-card[data-conversation-id]
+      // with data-selected="true" (no .conversation-item / aria-selected).
+      var nodes = doc.querySelectorAll('[data-conversation-id]');
       var candidates = [];
       for (var i = 0; i < nodes.length; i++) {
         var child = nodes[i].firstElementChild;
         candidates.push({
           conversationId: nodes[i].getAttribute('data-conversation-id'),
           ariaSelected: nodes[i].getAttribute('aria-selected') || (child && child.getAttribute && child.getAttribute('aria-selected')),
+          dataSelected: nodes[i].getAttribute('data-selected') || (child && child.getAttribute && child.getAttribute('data-selected')),
           className: nodes[i].className,
           childClassName: child && child.className,
         });
@@ -236,6 +240,7 @@
       var selected = doc.querySelector(
         '[data-conversation-id].active,' +
         '[data-conversation-id][aria-selected="true"],' +
+        '[data-conversation-id][data-selected="true"],' +
         '.conversation-item.active,' +
         '[data-conversation-id][class*="active"],' +
         '.conv-item.active,' +
@@ -460,6 +465,10 @@
   // AND'd. Prefer the newest group first so a build that carries several marker
   // sets is classified by the current contract.
   var CONVERSATION_NAVIGATION_MARKER_GROUPS = [
+    // WorkBuddy >= 5.13.2: handleConversationClick dropped loadSession and
+    // preserveListView; it now resolves the claw assistant route target and
+    // leaves in-flight desktop cloud task sessions.
+    ['conversationEngineRouteTarget', 'resolveClawAssistantRouteTarget', 'leaveInFlightDesktopCloudTaskSessions'],
     // WorkBuddy >= 5.7: ConversationList loader. Dedupes on loadSession, reads
     // options.conversationEngineRouteTarget and honours preserveListView.
     ['preserveListView', 'conversationEngineRouteTarget', 'loadSession'],
