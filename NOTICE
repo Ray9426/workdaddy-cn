@@ -66,6 +66,21 @@ https://github.com/Ray9426/workdaddy-cn (WorkBuddy domestic edition only):
   with the 5.13.2 pc_fusion_carousel_close selector; verified all automation
   tasks against WorkBuddy 5.13.2 (280 tests / 32 files total).
 
+Modifications made on 2026-12-20 by the maintainer of
+https://github.com/Ray9426/workdaddy-cn (WorkBuddy domestic edition only):
+- Fixed credit-exhaustion auto-resume not firing on WorkBuddy 5.13.2: terminal
+  quota/usage-limit errors are rendered as a "service error fallback" assistant
+  message while sessionStore.error stays empty. The controller snapshot and the
+  persistent rate-limit observer now recover the exhaustion verdict from that
+  official fallback text, and the account-quota text matcher covers the
+  enterprise quota messages (14013/14014/14023).
+- Added a rotation guard for copied conversations: when a session synced to the
+  new account is opened after switching, an exhaustion message older than the
+  persisted quota-resume record is treated as already handled instead of
+  triggering another rotation loop.
+- Added regression tests for the fallback-message classifier and the rotation
+  guard (282 tests / 32 files total).
+
 This program is licensed under the GNU Affero General Public License v3.0 or
 later (AGPL-3.0-or-later). The original upstream license notice is preserved
 in LICENSE; the full GNU AGPL v3 text is in LICENSE.AGPL-3.0.txt.

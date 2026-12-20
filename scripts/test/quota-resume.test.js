@@ -295,3 +295,99 @@ test('inject：重载后轮询待续跑记录，打开会话→标记发送→�
   const check = inject.slice(inject.indexOf('function maybeSmartRotate(reason) {'));
   assert.match(check, /quotaRotationBusy/);
 });
+
+test('5.13.2 服务错误兜底消息：sessionStore.error 为空时按官方文案还原耗尽结论', () => {
+  const helpers = loadAutoContinueHelpers();
+  const fallback = helpers.normalizeAutoContinueFallbackMessage;
+  const kind = helpers.autoContinueExhaustionKind;
+  const message = (text, extra = {}, rest = {}) => ({
+    messageType: 'assistant',
+    complete: true,
+    content: [{ type: 'text', text }],
+    extra: Object.assign({ isRequestError: true, isServiceErrorFallback: true, isRequestTerminal: true, modelId: 'step-5' }, extra),
+    ...rest,
+  });
+
+  // 2026-12-20 实测：14018 终局错误只留下兜底助手消息
+  const credits = fallback(message('积分已用完，请购买积分或升级套餐'));
+  assert.ok(credits, '14018 兜底文案必须识别为耗尽');
+  assert.equal(credits.quotaExhausted, true);
+  assert.equal(credits.usageLimited, false);
+  assert.equal(credits.rateLimited, false);
+  assert.equal(credits.requestModelId, 'step-5');
+  assert.equal(kind(credits), 'quota-exhausted');
+
+  const modelLimit = fallback(message('当前模型用量已达今日上限，请切换模型或稍后重试。', { modelId: 'hy3' }));
+  assert.ok(modelLimit);
+  assert.equal(modelLimit.usageLimited, true);
+  assert.equal(modelLimit.requestModelId, 'hy3');
+  assert.equal(kind(modelLimit), 'model-usage-limited');
+
+  const rate = fallback(message('请求过于频繁，请稍候再发送'));
+  assert.ok(rate);
+  assert.equal(rate.rateLimited, true);
+  assert.equal(kind(rate), '');
+
+  // 补全账号/企业额度文案：14013/14014/14023/14019/11145
+  for (const text of [
+    '腾讯企业用量已达上限，请联系管理员',
+    '企业账号当前不可用，请联系管理员',
+    '企业共享资源包已停服，且没有可用的独享包。请联系管理员处理。',
+    '本月 Token 额度已用尽，可前往 token.woa.com 了解使用详情',
+    '账号内移动 TokenPlan 算力豆余额已耗尽，请购买后重试',
+    '部门额度已用完。请联系管理员调整部门额度。',
+  ]) {
+    const hit = fallback(message(text));
+    assert.ok(hit && hit.quotaExhausted, text);
+    assert.equal(kind(hit), 'quota-exhausted', text);
+  }
+
+  // 通用兜底与网络类文案不能被误判成耗尽
+  assert.equal(fallback(message('抱歉，发生未知错误，暂时无法获取回复。请稍后重试、新建任务或切换模型。')), null);
+  assert.equal(fallback(message('模型长时间未返回内容。请切换模型后继续当前任务。')), null);
+  // 非终局 / 非服务错误兜底 / 普通助手消息不参与
+  assert.equal(fallback(message('积分已用完，请购买积分或升级套餐', {}, { complete: false, extra: { isServiceErrorFallback: true, isRequestError: true, isRequestTerminal: false } })), null);
+  assert.equal(fallback({ messageType: 'assistant', complete: true, content: [{ type: 'text', text: '积分已用完，请购买积分或升级套餐' }], extra: { isRequestTerminal: true } }), null);
+  assert.equal(fallback(null), null);
+});
+
+test('inject：快照/观察者接入兜底消息判定，并对切号后副本上的旧耗尽消息免二次轮换', () => {
+  const inject = fs.readFileSync(path.join(__dirname, '..', 'inject.js'), 'utf8').replace(/\r\n/g, '\n');
+
+  // 快照：sessionStore.error 为空时用兜底消息补 liveError，并暴露消息时间戳
+  const snapshot = inject.slice(inject.indexOf('function acControllerSnapshot(controller) {'), inject.indexOf('function acControllerCheck() {'));
+  assert.match(snapshot, /if \(!liveError\) liveError = normalizeAutoContinueFallbackMessage\(assistant\);/);
+  assert.match(snapshot, /assistantTime: isFinite\(assistantTime\) && assistantTime > 0 \? assistantTime : 0,/);
+
+  // 观察者：没有 sessionStore.error 时同样上报耗尽
+  const observer = inject.slice(inject.indexOf('function createModelRateLimitObserver(options) {'), inject.indexOf('function classifyAutoContinueError(error) {'));
+  assert.match(observer, /var fallbackError = normalizeAutoContinueFallbackMessage\(latestAssistant\);/);
+  assert.match(observer, /if \(!notifiedExhaustion && typeof options\.onQuotaExhausted === 'function'\)/);
+
+  // 轮换前闸门：同一会话里早于待续跑记录的错误消息视为已处理
+  const rotate = inject.slice(inject.indexOf('function quotaRotationSnapshotAlreadyHandled(snapshot) {'), inject.indexOf('function pollQuotaResume() {'));
+  assert.match(rotate, /if \(quotaRotationSnapshotAlreadyHandled\(snapshot\)\) \{/);
+  assert.match(inject, /quotaResumeLastRecord = record && record\.id \? record : null;/);
+
+  const start = inject.indexOf('function quotaRotationSnapshotAlreadyHandled(snapshot) {');
+  const end = inject.indexOf('function maybeQuotaExhaustedRotate(snapshot, source) {', start);
+  assert.ok(start > 0 && end > start, 'quotaRotationSnapshotAlreadyHandled 源码切片失败');
+  const sandbox = { quotaResumeLastRecord: null };
+  vm.createContext(sandbox);
+  vm.runInContext(inject.slice(start, end), sandbox);
+  const run = (snap) => vm.runInContext('quotaRotationSnapshotAlreadyHandled(' + JSON.stringify(snap) + ')', sandbox);
+
+  // 没有记录：正常轮换
+  assert.equal(run({ conversationId: 'conv-a', assistantTime: 1000 }), false);
+  sandbox.quotaResumeLastRecord = {
+    id: 'rec-1', status: 'ready', sessionId: 'conv-a', targetSessionId: 'conv-b', createdAt: 2000,
+  };
+  // 源会话 / 目标副本里早于记录的旧错误：已处理，不二次轮换
+  assert.equal(run({ conversationId: 'conv-a', assistantTime: 1000 }), true);
+  assert.equal(run({ conversationId: 'conv-b', assistantTime: 1000 }), true);
+  assert.equal(run({ conversationId: 'conv-b', assistantTime: 0 }), true);
+  // 副本上续跑后新产生的错误（晚于记录）：允许继续轮换
+  assert.equal(run({ conversationId: 'conv-b', assistantTime: 3000 }), false);
+  // 无关会话不受影响
+  assert.equal(run({ conversationId: 'conv-c', assistantTime: 1000 }), false);
+});

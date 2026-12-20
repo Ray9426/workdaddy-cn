@@ -17,7 +17,7 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 
 **来源（不是原创）**：WorkDaddy 原项目仓库已不可用，源码由社区从本机安装版 **1.2.23** 完整重建；本仓在其社区重建版本上接手，独立维护、发现即修、按 bug 出修复版。版权与许可沿用 AGPL-3.0-or-later，原始版权声明见 `LICENSE`，每一版改了什么记在 `NOTICE`。
 
-- 当前版本：`5.2.6`（`DAEMON_BUILD_ID = release-5.2.6-automation-fix`）
+- 当前版本：`5.2.7`（`DAEMON_BUILD_ID = release-5.2.7-quota-fallback-fix`）
 - 技术栈：纯 Node.js + 浏览器 JavaScript，无构建期打包，运行时只依赖 `ws`
 - 平台：Windows 10/11 x64（当前维护重点；macOS / Linux 脚本保留）
 
@@ -42,6 +42,8 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 - **不重复发送** —— 待续跑记录持久化在 `%APPDATA%\WorkDaddy\quota-resume.json`，发送前原子领取状态，重载或并发监测不会发两次；发送未确认不重试；输入框已有草稿不覆盖
 - **不误触发** —— 请求频率限流（6000 / 纯 429）只记频率限制，不当作耗尽去换号
 - **错误码对齐 WorkBuddy 5.13.2** —— 6000 = 请求频率限流、6003/6004/6007/6008/14024 = 模型用量限额；面板「模型限制」标签与预计恢复/解封时间按新语义显示
+- **兜底错误消息也能识别** —— 5.13.2 把终局额度/限额错误渲染成一条「服务错误兜底」助手消息、`sessionStore.error` 留空时，按官方文案还原耗尽结论（快照与常驻观察者共用）
+- **切号后不反复轮换** —— 打开新账号里同步过来的会话副本时，早于待续跑记录的旧耗尽消息视为已处理，不再二次换号
 
 ### 多账号与会话
 
@@ -77,6 +79,7 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 ### 界面与运行时
 
 - **WorkBuddy 5.13.2 适配** —— 会话点击 handler 改为按新标记组识别，打开/复制后的会话激活恢复可靠；侧栏选中会话读取 `data-selected="true"`；工作区绑定从编辑器 store 读取 `draft.selections.cwd`
+- **5.13.2 耗尽重续不生效** —— 额度/限额终局错误在 5.13.2 里只落在「服务错误兜底」助手消息上（`sessionStore.error` 为空），旧判定看不到耗尽、不换号；现按官方文案还原耗尽结论，并避免切号后副本上的旧错误消息引发循环轮换
 - **切号自动化发送误报「账号已变化」** —— 切号写入登录位后立即失效当前账号缓存，自动化切号后的 `session.create` / `session.wait` 不再读到上一账号而中断发送
 - **自动化选择模型瞬时失败** —— 遇到页面导航导致的 `Promise was collected` 等 CDP 错误自动重试；未知模型报错会列出当前可用模型 ID（5.13.2 已移除 hy3）
 - **5.13.2 首页运营弹窗漏关** —— 内置「页面就绪后自动关闭首页弹窗」模板升到 revision 4，补上 5.13.2 头像上方三合一运营位的关闭按钮
@@ -108,7 +111,7 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 
 ### Windows 便携版
 
-从 [Releases 页](https://github.com/Ray9426/workdaddy-cn/releases) 下载最新版本（当前 **v5.2.6**）的 `WorkDaddy-Portable-5.2.6.zip`，解压到任意目录：
+从 [Releases 页](https://github.com/Ray9426/workdaddy-cn/releases) 下载最新版本（当前 **v5.2.7**）的 `WorkDaddy-Portable-5.2.7.zip`，解压到任意目录：
 
 1. 先退出 WorkBuddy 客户端与旧版 WorkDaddy（运行目录里的 `Stop-WorkDaddy.cmd`）
 2. 解压覆盖到程序目录（首次安装则解压到新目录即可）
@@ -174,14 +177,14 @@ node scripts/check-release-config.js
 node --test --test-timeout=120000 scripts/test/*.test.js
 
 # 四个产品全量构建（需要 Git Bash、Inno Setup 6、Python、Go）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.6
+powershell -File scripts/build-win-release.ps1 -Version 5.2.7
 
 # 只打一个产品的便携包（不清理 release/，避免删掉其它产品的产物）
 WORKDADDY_BUILD_PROFILE=codedaddycn bash scripts/build-win-zip.sh
 ```
 
 - `scripts/` 是唯一改动面；`release/` 是产物目录，不要直接改里面的脚本当作修复
-- 测试文件（`scripts/test/*.test.js`）纳入版本控制；当前基线：**280 项测试 / 32 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖，`check-test-inventory.js` 会直接拦下
+- 测试文件（`scripts/test/*.test.js`）纳入版本控制；当前基线：**282 项测试 / 32 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖，`check-test-inventory.js` 会直接拦下
 - 推送任意分支或 PR：只做源码语法、版本一致性、构建矩阵、测试清单、PowerShell 解析、全部单元测试与 Go 启动器测试，不发布
 - GitHub Release 通过手动运行 `Windows Release` 工作流触发；当前对外发布只含 WorkBuddy 国内版便携包与 `SHA256SUMS.txt`
 - 版本号三处同步：`scripts/daemon.js` 的 `DAEMON_VERSION` + `DAEMON_BUILD_ID`、本 README 的当前版本行与构建示例、`scripts/check-release-config.js` 校验

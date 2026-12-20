@@ -1293,7 +1293,7 @@ function normalizeAutoContinueError(error) {
   if (!accountQuota && !modelUsage && !rateCode) {
     if (/rate.?limit|too many requests|频率|限流|过于频繁/i.test(textForMatch)) rateCode = true;
     else if (/模型.*(用量|次数|限额)|本小时用量|本小时次数|今日次数|今日上限|明日恢复|model.*(usage|limit|quota)/i.test(textForMatch)) modelUsage = true;
-    else if (/quota|credit|额度|积分|余额/i.test(textForMatch)) accountQuota = true;
+    else if (/quota|credit|额度|积分|余额|企业用量已达上限|企业账号当前不可用|企业共享资源包已停服/i.test(textForMatch)) accountQuota = true;
     else if (statusCode === 429) rateCode = true;
   }
   // 三类互斥：频率限流不换号；模型限额与账号积分/额度耗尽都走耗尽重续。
@@ -1334,6 +1334,29 @@ function normalizeAutoContinueError(error) {
   };
 }
 
+// WorkBuddy 5.13.2 会把终局额度/限额错误渲染成一条「服务错误兜底」助手消息
+// （extra.isRequestError / isServiceErrorFallback，正文是官方文案），此时
+// sessionStore.error 为空。按官方文案还原同类结构化结论，供快照与观察者复用。
+function normalizeAutoContinueFallbackMessage(message) {
+  if (!message || typeof message !== 'object') return null;
+  var extra = message.extra && typeof message.extra === 'object' ? message.extra : null;
+  if (!extra) return null;
+  if (extra.isRequestError !== true && extra.isServiceErrorFallback !== true) return null;
+  if (extra.isRequestTerminal !== true && message.complete !== true) return null;
+  var blocks = Array.isArray(message.content) ? message.content : [];
+  var parts = [];
+  for (var i = 0; i < blocks.length; i++) {
+    var block = blocks[i];
+    if (block && (block.type === 'text' || block.type === 'markdown') && typeof block.text === 'string') parts.push(block.text);
+  }
+  var text = parts.join('\n').trim();
+  if (!text || text.length > 240) return null;
+  var modelId = String(extra.modelId || extra.model || message.modelId || message.model || '').slice(0, 160);
+  var normalized = normalizeAutoContinueError({ message: text, requestModelId: modelId });
+  if (!normalized || (!normalized.quotaExhausted && !normalized.usageLimited && !normalized.rateLimited)) return null;
+  return normalized;
+}
+
 // Cap statistics have their own read-only subscription. Auto-continue may be
 // disabled or detach a finished reply before its terminal error arrives.
 function createModelRateLimitObserver(options) {
@@ -1343,6 +1366,7 @@ function createModelRateLimitObserver(options) {
     if (!alive) return;
     try {
       var state = controller.sessionStore.getState() || {};
+      var notifiedExhaustion = false;
       [state.error, state.warning].forEach(function (error) {
         var normalized = normalizeAutoContinueError(error);
         if (!normalized) return;
@@ -1361,6 +1385,7 @@ function createModelRateLimitObserver(options) {
               resetAt: normalized.resetAt || 0,
               kind: normalized.usageLimited ? 'model-usage-limited' : 'quota-exhausted',
             });
+            notifiedExhaustion = true;
           } catch (_) {}
         }
         if (!AUTO_CONTINUE_MODEL_LIMIT_CODES[normalized.code]) return;
@@ -1377,6 +1402,25 @@ function createModelRateLimitObserver(options) {
           errorResetAt: normalized.resetAt,
         };
       });
+      // 5.13.2 把终局额度错误转成兜底助手消息（sessionStore.error 为空）时，
+      // 观察者同样要上报耗尽，保证只靠观察者轮询的路径也能触发轮换。
+      if (!notifiedExhaustion && typeof options.onQuotaExhausted === 'function') {
+        try {
+          var messageState = controller.messageStore && typeof controller.messageStore.getState === 'function'
+            ? controller.messageStore.getState() : {};
+          var latestAssistant = selectAutoContinueAssistant(messageState);
+          var fallbackError = normalizeAutoContinueFallbackMessage(latestAssistant);
+          if (fallbackError && (fallbackError.quotaExhausted || fallbackError.usageLimited) && !fallbackError.rateLimited) {
+            options.onQuotaExhausted({
+              conversationId: String(controller.conversationId || ''),
+              assistantId: latestAssistant && String(latestAssistant.id || latestAssistant.requestId || ''),
+              code: fallbackError.code == null ? '' : fallbackError.code,
+              resetAt: fallbackError.resetAt || 0,
+              kind: fallbackError.usageLimited ? 'model-usage-limited' : 'quota-exhausted',
+            });
+          }
+        } catch (_) {}
+      }
       // Keep the sanitized cap after WorkBuddy clears a transient error, so a
       // temporary local API failure can retry on the next discovery heartbeat.
       if (binding.latest) options.record(binding.latest);
@@ -17500,7 +17544,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var sessionState = controller.sessionStore.getState();
         var error = sessionState && sessionState.error;
         var warning = sessionState && sessionState.warning;
+        var text = autoContinueMessageText(assistant);
+        var extra = assistant && assistant.extra || {};
+        var modelId = String((extra && (extra.modelId || extra.model)) || (assistant && (assistant.modelId || assistant.model)) || (session && (session.model || session.modelId)) || '').slice(0, 160);
+        var assistantTime = Number((assistant && (assistant.processingStartedAt || assistant.createTime || assistant.finishTime)) || (extra && (extra.processingStartedAt || extra.executorStartedAt)) || 0);
         var liveError = normalizeAutoContinueError(error || warning);
+        // 5.13.2 把终局额度/限额错误转成兜底助手消息（sessionStore.error 为空），按正文还原耗尽结论。
+        if (!liveError) liveError = normalizeAutoContinueFallbackMessage(assistant);
         if (liveError) acErrorSnapshots[String(controller.conversationId)] = { error: liveError, assistantId: assistant && String(assistant.id || assistant.requestId || '') };
         var rememberedRecord = acErrorSnapshots[String(controller.conversationId)] || null;
         var currentAssistantId = assistant && String(assistant.id || assistant.requestId || '');
@@ -17509,14 +17559,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (rememberedRecord && currentAssistantId && rememberedRecord.assistantId && rememberedRecord.assistantId !== currentAssistantId) delete acErrorSnapshots[String(controller.conversationId)];
         var normalizedError = liveError || rememberedError;
         var errText = [error && error.code, warning && warning.code].filter(Boolean).join(' ');
-        var text = autoContinueMessageText(assistant);
-        var extra = assistant && assistant.extra || {};
-        var modelId = String((extra && (extra.modelId || extra.model)) || (assistant && (assistant.modelId || assistant.model)) || (session && (session.model || session.modelId)) || '').slice(0, 160);
         return {
           conversationId: String(controller.conversationId || ''),
           version: Number(messageState.version || 0),
           assistant: assistant,
           assistantId: assistant && String(assistant.id || assistant.requestId || ''),
+          assistantTime: isFinite(assistantTime) && assistantTime > 0 ? assistantTime : 0,
           text: text,
           completionMarker: acHasMarker(text),
           complete: !!(assistant && assistant.complete === true),
@@ -21125,6 +21173,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var quotaResumePollInFlight = false;
     var quotaResumeRunning = null;
     var quotaResumeNotified = Object.create(null);
+    // 最近一次从 /api/quota-resume 读到的待续跑记录（含源/目标会话与创建时间），
+    // 用于识别「切号后打开副本时重新投影出来的旧耗尽消息」，避免二次轮换。
+    var quotaResumeLastRecord = null;
+    var quotaRotationSkipLogged = Object.create(null);
 
     function quotaRotationAccountUid() {
       if (state.current && state.current.uid) return Promise.resolve(String(state.current.uid));
@@ -21197,12 +21249,37 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       quotaNoticeTimers[key] = setTimeout(check, 700);
     }
 
+    // 切换账号会把刚耗尽的那轮对话复制到新账号（消息/请求 ID 重建，时间戳保留）。
+    // 重载后打开副本时，历史投影会把那条兜底错误重新投影成 error 快照；轮换记录
+    // 同时保存源会话、目标会话与创建时间，同一会话里早于该记录的错误属于已处理过的旧错误。
+    function quotaRotationSnapshotAlreadyHandled(snapshot) {
+      var record = quotaResumeLastRecord;
+      if (!record || !record.id || !snapshot) return false;
+      var convId = String(snapshot.conversationId || '');
+      if (!convId) return false;
+      if (convId !== String(record.sessionId || '') && convId !== String(record.targetSessionId || '')) return false;
+      var createdAt = Number(record.createdAt || 0);
+      var messageAt = Number(snapshot.assistantTime || 0);
+      return createdAt > 0 && (!(messageAt > 0) || messageAt <= createdAt);
+    }
+
     function maybeQuotaExhaustedRotate(snapshot, source) {
       if (!alive || !CAPS.accounts || !smartRotationEnabled() || quotaRotationBusy) return;
       var exhaustedKind = autoContinueExhaustionKind(snapshot);
       if (!exhaustedKind) return;
       var conversationId = String(snapshot.conversationId || '').trim();
       if (!conversationId) return;
+      if (quotaRotationSnapshotAlreadyHandled(snapshot)) {
+        var skipKey = conversationId + '|' + String(snapshot.assistantId || '');
+        if (!quotaRotationSkipLogged[skipKey]) {
+          quotaRotationSkipLogged[skipKey] = true;
+          acLog('quota-rotation-skip-resumed', {
+            conversationId: conversationId, assistantId: snapshot.assistantId || '',
+            kind: exhaustedKind, messageAt: Number(snapshot.assistantTime || 0),
+          });
+        }
+        return;
+      }
       var kindLabel = quotaResumeKindLabel(exhaustedKind);
       quotaRotationBusy = true;
       var release = function () { quotaRotationBusy = false; };
@@ -21283,7 +21360,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         quotaResumePollInFlight = false;
         if (!alive) return;
         var record = result && result.record;
-        if (!record || !record.id) return;
+        quotaResumeLastRecord = record && record.id ? record : null;
+        if (!quotaResumeLastRecord) return;
         if (record.status === 'failed') {
           if (!quotaResumeNotified[record.id]) {
             quotaResumeNotified[record.id] = true;
@@ -21298,6 +21376,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     function startQuotaResume(record) {
       if (!alive || quotaResumeRunning || !record || !record.id) return;
+      quotaResumeLastRecord = record;
       var sessionId = String(record.targetSessionId || '').trim();
       if (!sessionId) {
         quotaResumeNotified[record.id] = true;
