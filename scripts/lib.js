@@ -2157,7 +2157,7 @@ function retireLogoutMarker(log = () => {}, file = AUTH_FILE) {
         timeout: 15000,
         stdio: 'pipe',
       });
-      if (fs.existsSync(LOGOUT_MARKER)) throw new Error('标记仍然存在');
+      if (fs.existsSync(marker)) throw new Error('标记仍然存在');
       log('[switch] 已通过系统授权清理 WorkBuddy 登录退出标记');
       return true;
     } catch (e2) {
@@ -2653,6 +2653,10 @@ function switchTo(dataDir, uid, log = () => {}) {
   }
   // Legacy call shape retained for source-compatible launchers: retireLogoutMarker(log);
   retireLogoutMarker(log, target);
+  // [wd-5.13] 登出标记也按登录位各写一份：WorkBuddy 5.13 启动时只要发现
+  // <数据根>/auth/<登录文件>.logged-out 存在就直接按未登录处理（logoutMarkerHit），
+  // 只清扩展目录那份会留下「切了号、客户端仍停在登录欢迎页」的假切换。
+  if (mirror && !samePath(mirror, target)) retireLogoutMarker(log, mirror);
   updateMeta(dataDir, {
     uid: String(acct.uid),
     type: acct.type,

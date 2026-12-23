@@ -33,6 +33,16 @@ async function selectAutomationModel({ model, conversationId, accountUid }) {
   }
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // 让出一个宏任务但不经 setTimeout：窗口最小化/隐藏时 Chromium 会把页面定时器节流到
+  // ~1s/次（隐藏更久还会更慢），循环 await sleep 能把整个 evaluate 拖过 CDP 15s 超时
+  // （报「CDP 请求超时: Runtime.evaluate」）。MessageChannel 的任务不受定时器节流影响。
+  const yieldTask = () => new Promise((resolve) => {
+    try {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => { try { channel.port1.close(); } catch (_) {} resolve(); };
+      channel.port2.postMessage(0);
+    } catch (_) { setTimeout(resolve, 0); }
+  });
   const openMenu = async () => {
     if (!document.querySelector('.cr-model-selector__popover')) trigger.click();
     for (let attempt = 0; attempt < 40; attempt++) {
@@ -102,7 +112,18 @@ async function selectAutomationModel({ model, conversationId, accountUid }) {
     }
     throw error;
   } finally {
-    if (document.querySelector('.cr-model-selector__popover')) trigger.click();
+    // onSelect() 之后 React 还需要一次提交才会卸载 popover。若在提交前就点 trigger，
+    // 会把已关闭的菜单重新打开并停在输入框上方（弹层会吞掉后续发送点击）。
+    // 这里的等待必须用 yieldTask（MessageChannel）而不是 sleep：窗口最小化/隐藏时
+    // setTimeout 被节流到 ~1s/次，12 次 40ms 循环会变成十几秒，直接把 CDP evaluate 拖超时。
+    for (let attempt = 0; attempt < 8 && document.querySelector('.cr-model-selector__popover'); attempt++) await yieldTask();
+    if (document.querySelector('.cr-model-selector__popover')) {
+      trigger.click();
+      for (let attempt = 0; attempt < 8 && document.querySelector('.cr-model-selector__popover'); attempt++) await yieldTask();
+      if (document.querySelector('.cr-model-selector__popover')) {
+        try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true })); } catch (_) {}
+      }
+    }
   }
 }
 

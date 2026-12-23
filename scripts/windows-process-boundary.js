@@ -6,7 +6,9 @@ const { spawnSync } = require('child_process');
 
 const ALLOWED_WORKBUDDY_PROCESS_NAMES = new Set([
   'workbuddy.exe',
+  'workbuddy-app.exe',
   'workbuddyai.exe',
+  'workbuddyai-app.exe',
   'codebuddy.exe',
 ]);
 
@@ -347,7 +349,11 @@ function buildNativeProcessQuery(helperPath, processSource) {
     throw new Error('Native process query requires a trusted absolute helper and source');
   }
   const quotedHelper = helper.replace(/'/g, "''");
-  return `. '${quotedHelper}'; ${source} | ForEach-Object { ConvertTo-WorkDaddyProcessRecordIfPresent -Process $_ } | Where-Object { $null -ne $_ } | ConvertTo-Json -Compress -Depth 4`;
+  // Windows PowerShell 5.1 在 stdout 被重定向时按控制台代码页（中文系统为 GBK）输出，
+  // 调用方一律按 utf8 解析：可执行文件路径带中文（如 R:\AI工作空间\…）时整段乱码，
+  // realpath 找不到进程路径，进程核验结果恒为空（safeClientRunning() 恒 null）。
+  // 前缀强制 UTF-8 输出，与 lib.js / win-launcher.js 的取数脚本保持同一写法。
+  return `[Console]::OutputEncoding=[Text.Encoding]::UTF8; . '${quotedHelper}'; ${source} | ForEach-Object { ConvertTo-WorkDaddyProcessRecordIfPresent -Process $_ } | Where-Object { $null -ne $_ } | ConvertTo-Json -Compress -Depth 4`;
 }
 
 function sameWindowsFilePath(a, b) {

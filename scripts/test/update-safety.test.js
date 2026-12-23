@@ -418,3 +418,14 @@ test('镜像站没发布 SHA256SUMS.txt 时，release notes 里的哈希仍能�
   assert.match(daemon, /async function downloadChecksumsMap\(dest, urls, assetName\)/, '校验文件也要支持跨源获取');
   assert.match(daemon, /for \(const item of mirrors\) addChecksums\(item\.checksumsUrl\)/, '缺失时要尝试镜像上的校验文件');
 });
+
+test('页面就绪的启动更新检查要做节流，避免切号重载时反复打更新源', () => {
+  const inject = readSource('inject.js');
+  const start = inject.indexOf("var UPDATE_STARTUP_KEY = 'workdaddy.update.startupCheckAt.'");
+  assert.notEqual(start, -1, '启动更新检查必须带 localStorage 时间戳键');
+  const block = inject.slice(start, inject.indexOf('}, 1500);', start));
+  assert.match(block, /Date\.now\(\) - lastStartupCheck < 10 \* 60 \* 1000/, '10 分钟内重复就绪不得再次强制检查');
+  assert.match(block, /checkForUpdate\(false\); return;/, '节流命中时只读缓存状态（非强制）');
+  assert.match(block, /localStorage\.setItem\(UPDATE_STARTUP_KEY, String\(Date\.now\(\)\)\)/, '首次强制检查前要写入时间戳');
+  assert.match(block, /checkForUpdate\(true\);/, '超过节流窗口仍要强制检查一次');
+});

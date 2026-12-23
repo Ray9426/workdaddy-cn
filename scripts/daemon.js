@@ -3813,6 +3813,9 @@ function cdpFocusDiagnostics(label, extra = {}) {
 }
 
 async function cdpMouseClick(source, x, y, extra = {}, options = {}) {
+  // 页面最上层若还盖着 WorkBuddy 启动骨架/「启动失败」遮罩，派发的点击会全部落在遮罩上：
+  // 界面毫无反应，调用方却以为点过了（自动化发送的典型故障）。点击前先把它摘掉。
+  await dismissAutomationSkeletonOverlay();
   await cdpFocusDiagnostics('mouse-click:before', { source, x, y, ...extra });
   log('[cdp-focus-diagnostics] mouse-click:dispatch ' + JSON.stringify({ source, x, y, extra, targetUrl: cdp.targetUrl, targetTitle: cdp.targetTitle }));
   // 页面未产出绘制帧时，mouseMoved 的 ACK 可卡约 5 秒，期间坐标可能已过期。
@@ -4698,6 +4701,10 @@ async function cdpLoop() {
 }
 
 async function reloadWorkBuddyPage(options = {}) {
+  // 冷切换会先退出并重启客户端，CDP 要等 cdpLoop 下一轮重连（CDP_RECONNECT_MS）。
+  // 不留宽限会把已经切好的账号误判成「CDP 未连接，无法自动刷新窗口」而中止任务。
+  const cdpWaitUntil = Date.now() + Math.max(0, Number(options.waitForCdpMs) || 0);
+  while (!cdp.connected && Date.now() < cdpWaitUntil) await sleep(200);
   if (!cdp.connected) throw new Error('CDP 未连接，无法自动刷新窗口');
   const withTimeout = (promise, ms, label) => new Promise((resolve, reject) => {
     let settled = false;
@@ -4863,6 +4870,44 @@ function queryWindowsWorkBuddyProcesses() {
   return enumerationProcessList(enumerateWindowsWorkBuddyProcesses());
 }
 
+// WorkBuddy 5.13 起官方安装改成版本化布局：安装根的 WorkBuddy.exe 只是启动桩，
+// 真正带窗口与 CDP 的 Electron 主程序在 <安装根>\versions\<版本>\WorkBuddy-app.exe。
+// workbuddy-target.json 仍指向安装根（启动桩），只按 dirname 严格比较会把正常升级后的
+// 运行进程误判成「另一安装目录运行」，safeClientRunning() 恒为 null —— 冷切换、
+// 一键恢复（/api/client/relaunch）、共享池备份恢复全被 409 拒绝。
+// __wbsVersionedBinaryBlockStart
+function workBuddyVersionedInstallRoot(candidate) {
+  if (!candidate) return '';
+  const versionsDir = path.win32.dirname(path.win32.dirname(candidate));
+  if (path.win32.basename(versionsDir).toLowerCase() !== 'versions') return '';
+  return path.win32.dirname(versionsDir);
+}
+
+// 同一安装根下 versions\<版本>\ 里的真实主程序（*-app.exe 优先，版本号倒序取最新）。
+function workBuddyVersionedBinary(configuredBin) {
+  if (!configuredBin) return null;
+  const versionsDir = path.win32.join(path.win32.dirname(configuredBin), 'versions');
+  let versions = [];
+  try {
+    versions = fs.readdirSync(versionsDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+      .map((entry) => entry.name)
+      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true, sensitivity: 'base' }));
+  } catch (_) { return null; }
+  for (const version of versions) {
+    let files = [];
+    try { files = fs.readdirSync(path.win32.join(versionsDir, version)); } catch (_) { continue; }
+    const ordered = files.filter((name) => /-app\.exe$/i.test(name)).concat(files.filter((name) => !/-app\.exe$/i.test(name)));
+    for (const name of ordered) {
+      if (!PROFILE_BINARY_NAMES.has(name.toLowerCase())) continue;
+      const candidate = path.win32.join(versionsDir, version, name);
+      try { if (fs.existsSync(candidate)) return candidate; } catch (_) {}
+    }
+  }
+  return null;
+}
+// __wbsVersionedBinaryBlockEnd
+
 function resolveWorkBuddyBinary() {
   if (!IS_WIN) return WORKBUDDY_BINARY;
   if (wbBinaryCache) return wbBinaryCache;
@@ -4878,7 +4923,7 @@ function resolveWorkBuddyBinary() {
     }
   };
   const { execFileSync } = require('child_process');
-  const psCmd = (cmd) => execFileSync('powershell', ['-NoProfile', '-Command', cmd], { encoding: 'utf8', timeout: 8000, windowsHide: true });
+  const psCmd = (cmd) => execFileSync('powershell', ['-NoProfile', '-Command', '[Console]::OutputEncoding=[Text.Encoding]::UTF8; ' + cmd], { encoding: 'utf8', timeout: 8000, windowsHide: true });
   const processEnumeration = enumerateWindowsWorkBuddyProcesses();
   // 解析运行中的安装目录前必须确认枚举完整，部分结果不得用来选择或无进程结论。
   assertProcessEnumerationComplete(processEnumeration);
@@ -4900,12 +4945,21 @@ function resolveWorkBuddyBinary() {
     return (wbBinaryCache = envBin);
   }
   if (configuredBin) {
-    const sameConfiguredInstall = runningBin && PROFILE_BINARY_NAMES.has(path.win32.basename(runningBin).toLowerCase()) &&
-      sameWindowsPath(path.win32.dirname(runningBin), path.win32.dirname(configuredBin));
+    const runningName = runningBin ? path.win32.basename(runningBin).toLowerCase() : '';
+    const sameConfiguredInstall = !!runningBin && PROFILE_BINARY_NAMES.has(runningName) && (
+      sameWindowsPath(path.win32.dirname(runningBin), path.win32.dirname(configuredBin)) ||
+      // [wd-5.13] 版本化安装：配置指向安装根（启动桩），实际跑的是 versions\<版本>\*-app.exe
+      (/-app\.exe$/.test(runningName) &&
+        !!workBuddyVersionedInstallRoot(runningBin) &&
+        sameWindowsPath(workBuddyVersionedInstallRoot(runningBin), path.win32.dirname(configuredBin)))
+    );
     if (runningBin && !sameConfiguredInstall) {
       throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
     }
-    return (wbBinaryCache = configuredBin);
+    // 进程校验（verifiedWindowsWorkBuddyProcesses）按可执行文件所在目录比对，
+    // 必须返回正在运行的那份；没在跑时优先取版本目录里的真实主程序（启动桩不应答 CDP）。
+    if (runningBin && sameConfiguredInstall) return (wbBinaryCache = runningBin);
+    return (wbBinaryCache = workBuddyVersionedBinary(configuredBin) || configuredBin);
   }
   // 2) 运行中当前 profile 的主程序优先（便携安装）。
   if (runningBin) return (wbBinaryCache = runningBin);
@@ -5845,7 +5899,7 @@ function automationSwitchAccount(account, options = {}) {
         catch (error) { officialAutomationSync.error = '官方定时任务同步失败'; log(`[automation-switch] 官方定时任务同步失败: ${error.message}`); }
       }
       pendingAutomationAccountSwitch = { account: { uid: acct.uid, nickname: acct.nickname } };
-      await reloadWorkBuddyPage({ account: acct });
+      await reloadWorkBuddyPage({ account: acct, waitForCdpMs: 20000 });
       if (pendingAutomationAccountSwitch) {
         const switchEvent = pendingAutomationAccountSwitch;
         pendingAutomationAccountSwitch = null;
@@ -6051,6 +6105,19 @@ function startAutomationRun(task, event = null) {
         await cancellableWait(100,isCancelled);
       }
       throw new Error('未确认会话发送回执，请检查 WorkBuddy；不会自动重发');
+    } catch (error) {
+      // 发送已经点下去但没被确认：趁还在当前账号把输入框里残留的本轮消息清掉，
+      // 否则切号后它会被 WorkBuddy 当成首页草稿恢复出来，卡住下一个账号。
+      if (op === 'session.create' && sendSubmitted && !isCancelled()) {
+        try {
+          const cleaned = await withInput(() => clearAutomationLeftoverMessage(detail.message));
+          if (cleaned && cleaned.cleared) appendRunLog('session:cleanup:composer-cleared');
+          else if (cleaned && !cleaned.skipped) appendRunLog('session:cleanup:composer-not-cleared');
+        } catch (cleanupError) {
+          appendRunLog('session:cleanup:failed:' + String(cleanupError && cleanupError.message || cleanupError).slice(0, 100));
+        }
+      }
+      throw error;
     } finally {
       if (op === 'session.create' && modelSelection && modelSelection.changed) {
         try {
@@ -6225,6 +6292,28 @@ function rememberTokenRefreshSuccess(uid, file, auth) {
   saveTokenRefreshState();
 }
 
+// 刷新接口明确返回 refresh token 已被吊销（invalid_grant / revoked）时，
+// 这份备份已经不可能再续期：面板要显示「需重新登录」，轮换/保活不再把它当有效账号。
+function isRefreshTokenRevokedError(error) {
+  return /invalid_grant|refresh token revoked|invalid refresh token|token revoked/i.test(String(error || ''));
+}
+
+function rememberTokenRefreshRevoked(uid, file, error) {
+  const signature = accountBackupSignature(file);
+  if (!signature) return;
+  const prev = loadTokenRefreshState().accounts[String(uid)] || {};
+  loadTokenRefreshState().accounts[String(uid)] = {
+    signature,
+    credentialsPersisted: false,
+    revoked: true,
+    revokedReason: String(error || '').slice(0, 120),
+    lastRefreshTime: prev.lastRefreshTime || null,
+    expiresAt: prev.expiresAt || null,
+    refreshExpiresAt: prev.refreshExpiresAt || null,
+  };
+  saveTokenRefreshState();
+}
+
 /**
  * 有效期必须来自实际持有的凭据，不能使用旧版仅保存的公开时间。
  */
@@ -6236,6 +6325,11 @@ function listAccountsWithRuntimeTokenCache() {
     const cached = backupAuthRuntimeCache.get(account.uid);
     if (cached && cached.signature !== signature) {
       backupAuthRuntimeCache.delete(account.uid);
+    }
+    // 备份文件被重新写入（重新登录 / 客户端刷新）后签名变化，吊销标记自动失效。
+    const stateRecord = loadTokenRefreshState().accounts[String(account.uid)];
+    if (stateRecord && stateRecord.revoked === true && stateRecord.signature === signature) {
+      return Object.assign({}, account, { authValid: false, tokenRevoked: true });
     }
     const persisted = persistedTokenRefreshState(account.uid, signature);
     const auth = cached && cached.signature === signature && cached.root && cached.root.auth
@@ -6332,6 +6426,7 @@ async function performAccountTokenRefresh(uid, options) {
   const result = await refreshAuthToken(auth, { apiHost: PROFILE.apiHost, fetchImpl: globalThis.fetch, now });
   if (!result.ok) {
     log(`[token-refresh] 账号 ${uid} 刷新失败: ${redactDiagnosticText(result.error, 300)}`);
+    if (isRefreshTokenRevokedError(result.error)) rememberTokenRefreshRevoked(uid, file, result.error);
     return { root, refreshed: false, error: result.error };
   }
   const nextRoot = Object.assign({}, root, { auth: result.auth });
@@ -11118,7 +11213,20 @@ function automationAgentSurfaceExpression(focusComposer) {
       composer.focus();
       if(composer.tagName!=='TEXTAREA'){var selection=window.getSelection();var range=document.createRange();range.selectNodeContents(composer);selection.removeAllRanges();selection.addRange(range)}
     }
-    return {ready:ready,newTaskReady:newTaskReady,activeNewTask:activeNewTask,hasComposer:!!composer,composerText:composerText(composer),button:button,boundWorkspace:boundWorkspace,boundWorkspaceFull:boundWorkspaceFull,boundWorkspaceCwd:boundWorkspaceCwd,workspaces:workspaces};
+    // 清空草稿依赖键盘命令打到 composer 上：把「焦点/选区是否真的落在输入框里」一并带回，
+    // 供调用方在发 selectAll/Backspace 之前确认（切号后页面水合阶段偶发焦点被抢）。
+    var composerFocused=false,selectionInComposer=false;
+    try{
+      var activeEl=document.activeElement;
+      composerFocused=!!composer&&!!activeEl&&(activeEl===composer||composer.contains(activeEl));
+      var currentSelection=window.getSelection();
+      selectionInComposer=!!composer&&!!currentSelection&&currentSelection.rangeCount>0&&composer.contains(currentSelection.getRangeAt(0).commonAncestorContainer);
+    }catch(_){}
+    // WorkBuddy 5.13+ 启动骨架层（#skeleton-root，内含全屏 #sk-overlay「启动失败/重启」）。
+    // 窗口最小化/隐藏时官方摘骨架的 rAF 被暂停，骨架一直盖在界面上吞掉所有真实点击。
+    var skeletonBlocking=false;
+    try{var skRoot=document.getElementById('skeleton-root');skeletonBlocking=!!skRoot&&getComputedStyle(skRoot).display!=='none';}catch(_){}
+    return {ready:ready,newTaskReady:newTaskReady,activeNewTask:activeNewTask,hasComposer:!!composer,composerText:composerText(composer),composerFocused:composerFocused,selectionInComposer:selectionInComposer,composerTextarea:!!composer&&composer.tagName==='TEXTAREA',button:button,boundWorkspace:boundWorkspace,boundWorkspaceFull:boundWorkspaceFull,boundWorkspaceCwd:boundWorkspaceCwd,workspaces:workspaces,skeletonBlocking:skeletonBlocking};
   })()`;
 }
 
@@ -11128,6 +11236,102 @@ async function readAutomationAgentSurface(focusComposer = false) {
     returnByValue: true,
   });
   return response && response.result && response.result.value;
+}
+
+// WorkBuddy 5.13+ 的启动骨架 #skeleton-root 由 index.html 里的 skeleton-bootstrap.js 管理：
+// 官方摘除要走 requestAnimationFrame（window.__removeSkeleton），窗口最小化/被隐藏时
+// Chromium 暂停 rAF → 骨架摘不掉，25 秒后还会弹出全屏 #sk-overlay「启动失败/重启」
+// （z-index 100000）。它盖在页面最上层，cdpMouseClick 派发的真实点击全部落在遮罩上
+// （日志里看得到点击已派发、界面上什么都没发生，最终报「输入框仍有内容，未确认发送」）。
+// 这个表达式不依赖 rAF：直接把遮罩隐藏并移除骨架节点。
+function automationDismissSkeletonExpression() {
+  return `(function(){
+    try{
+      var sk=document.getElementById('skeleton-root');
+      var ov=document.getElementById('sk-overlay');
+      if(!sk&&!ov)return {present:false,dismissed:false};
+      var skVisible=!!sk&&getComputedStyle(sk).display!=='none';
+      var ovVisible=!!ov&&getComputedStyle(ov).display!=='none'&&ov.getClientRects().length>0;
+      var present=skVisible||ovVisible;
+      try{if(typeof window.__removeSkeleton==='function')window.__removeSkeleton({animate:false});}catch(_){}
+      try{if(ov)ov.style.display='none';}catch(_){}
+      try{if(sk){sk.style.display='none';if(sk.parentNode)sk.parentNode.removeChild(sk);}}catch(_){}
+      return {present:present,dismissed:!document.getElementById('skeleton-root')};
+    }catch(e){return {present:false,dismissed:false,error:String(e)}}
+  })()`;
+}
+
+async function dismissAutomationSkeletonOverlay() {
+  try {
+    const response = await cdpSend('Runtime.evaluate', { expression: automationDismissSkeletonExpression(), returnByValue: true });
+    const value = response && response.result && response.result.value;
+    if (value && value.present) log('[automation-skeleton] 已移除残留启动骨架遮罩: ' + JSON.stringify(value));
+    return value || null;
+  } catch (_) { return null; }
+}
+
+// 沿首页 composer 的 React fiber 找到 WorkBuddy 官方的 composer store（5.13+ 的输入状态源），
+// 调它的 api.clear()：和界面上的清空走同一条 state 更新，既清编辑器也会让持久化草稿被删。
+// 只在「新建任务」页生效，避免在普通会话页误清别的输入框。
+function automationStoreClearComposerExpression() {
+  return `(function(){
+    try{
+      function visible(el){if(!el||el.closest('.wbs-root'))return false;var r=el.getBoundingClientRect();var s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'}
+      var tab=Array.from(document.querySelectorAll('button.conversation-list-tab-button.active')).some(function(el){var aria=(el.getAttribute('aria-label')||'').trim();var text=(el.innerText||el.textContent||'').trim();return /^(新建任务|New Task)$/i.test(aria)||/^(新建任务|New Task)$/i.test(text)});
+      if(!tab)return {ok:false,error:'not-new-task'};
+      var composers=Array.from(document.querySelectorAll('[contenteditable="true"],textarea')).filter(visible);
+      var composer=composers.find(function(el){return !!el.closest('.wb-home-composer')})||composers[0];
+      if(!composer)return {ok:false,error:'no-composer'};
+      var store=null,node=composer,up=0;
+      for(;node&&up<20&&!store;up++,node=node.parentElement){
+        var fk=Object.keys(node).find(function(k){return k.indexOf('__reactFiber$')===0||k.indexOf('__reactInternalInstance$')===0});
+        if(!fk)continue;
+        for(var f=node[fk],d=0;f&&d<160;d++,f=f.return){
+          var p=f.memoizedProps,s=p&&p.store;
+          if(s&&typeof s.getSnapshot==='function'&&s.api&&typeof s.api.getDraft==='function'){store=s;break}
+        }
+      }
+      if(!store||!store.api||typeof store.api.clear!=='function')return {ok:false,error:'no-store'};
+      store.api.clear({keepSelections:true});
+      return {ok:true};
+    }catch(e){return {ok:false,error:String(e)}}
+  })()`;
+}
+
+async function storeClearAutomationComposer() {
+  const response = await cdpSend('Runtime.evaluate', { expression: automationStoreClearComposerExpression(), returnByValue: true }).catch(() => null);
+  const value = response && response.result && response.result.value;
+  return !!(value && value.ok);
+}
+
+// 轮询等待新建任务输入框被清空；清空返回最新 surface，超时/离开新建任务页返回 null。
+async function waitAutomationComposerEmpty(options, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  do {
+    await sleep(100);
+    if (options && options.guard) await options.guard();
+    const surface = await readAutomationAgentSurface(false).catch(() => null);
+    if (surface && surface.newTaskReady && !surface.composerText) return surface;
+  } while (Date.now() < deadline);
+  return null;
+}
+
+// 用键盘编辑命令清空 composer：先确认焦点/选区真的落在输入框里（切号后页面水合阶段
+// 偶发焦点被抢，selectAll/Backspace 会打空），再发 selectAll + Backspace，让 Slate 感知
+// beforeinput 并同步 model。清空成功返回最新 surface，否则返回 null。
+async function keyClearAutomationComposer(options) {
+  let surface = await readAutomationAgentSurface(true).catch(() => null);
+  if (!surface || !surface.newTaskReady) return null;
+  if (!surface.composerFocused || (!surface.composerTextarea && !surface.selectionInComposer)) {
+    await sleep(120);
+    surface = await readAutomationAgentSurface(true).catch(() => null);
+    if (!surface || !surface.newTaskReady) return null;
+  }
+  await cdpSend('Input.dispatchKeyEvent', { type: 'rawKeyDown', commands: ['selectAll'] });
+  await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp' });
+  await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
+  await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
+  return waitAutomationComposerEmpty(options, 1200);
 }
 
 // 归一化工作目录：去掉尾部分隔符，便于与 fiber 上的 cwd 精确比对。
@@ -11245,6 +11449,8 @@ async function navigateAutomationWorkspace({ cwd, workspace, guard }) {
 
 async function ensureAutomationNewTask(options = {}) {
   if (!cdp.connected) throw new Error('CDP 未连接');
+  // 页面刚 reload（切号）且窗口最小化时，WorkBuddy 的启动骨架遮罩摘不掉，会一直盖着界面。
+  await dismissAutomationSkeletonOverlay();
   // 指定工作目录（cwd / 工作区名）时，先走侧栏工作区自己的「新建任务」入口，
   // 让 WorkBuddy 把新会话绑定到目标目录；不指定则沿用默认（~/WorkBuddy/<时间戳>）。
   let boundWorkspace = null;
@@ -11274,6 +11480,15 @@ async function ensureAutomationNewTask(options = {}) {
     } catch (error) {
       if (!/Execution context was destroyed|Cannot find (?:default execution context|context with specified id)/i.test(String(error && error.message || error))) throw error;
       surface = null;
+    }
+    // 启动骨架还盖着界面（最小化窗口 reload 后官方 rAF 摘除失效）：先摘掉再继续等界面。
+    if (surface && surface.skeletonBlocking) {
+      await dismissAutomationSkeletonOverlay();
+      if (options.guard) await options.guard();
+      readySince = null;
+      await sleep(150);
+      surface = null;
+      continue;
     }
     if (surface && surface.newTaskReady && surface.hasComposer) {
       // Allow route initialization to settle before focusing a newly mounted editor.
@@ -11326,24 +11541,56 @@ async function ensureAutomationNewTask(options = {}) {
   if (options.guard) await options.guard();
   surface = await readAutomationAgentSurface(true);
   if (!surface || !surface.newTaskReady || surface.composerText !== originalDraftText) throw new Error('页面或草稿已变化，已保留草稿并取消发送');
-  // The renderer helper already verified the saved draft. These
-  // commands go to the editor directly, avoiding native macOS menu shortcuts.
+  // The renderer helper already verified the saved draft. Clearing goes through
+  // the editor first (trusted commands keep Slate's selection/beforeinput in
+  // sync) and falls back to the official composer store when the freshly
+  // hydrated page steals focus or re-renders mid-keystroke; retry instead of
+  // giving up after a single pass (leaving the draft behind used to cascade
+  //「原输入框草稿已保存到暂存」/「尚未清空」into every following account).
   if (surface.composerText) {
-    await cdpSend('Input.dispatchKeyEvent', { type: 'rawKeyDown', commands: ['selectAll'] });
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp' });
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
-    const clearDeadline = Date.now() + 3000;
-    do {
-      await sleep(100);
-      if (options.guard) await options.guard();
+    let cleared = await keyClearAutomationComposer(options);
+    if (!cleared) cleared = await keyClearAutomationComposer(options);
+    if (!cleared && await storeClearAutomationComposer()) cleared = await waitAutomationComposerEmpty(options, 1500);
+    if (!cleared) {
       surface = await readAutomationAgentSurface(false);
-      if (surface && surface.newTaskReady && !surface.composerText) break;
-    } while (Date.now() < clearDeadline);
+      if (!surface || !surface.newTaskReady || surface.composerText) throw new Error('新建任务输入框尚未清空，原草稿已保留在暂存');
+    }
+    // 留出 WorkBuddy 500ms 防抖持久化的时间再复核一次：若此时又被水合/重渲染填回来，
+    // 宁可失败也不能带着残留草稿继续发送。
+    await sleep(650);
+    surface = await readAutomationAgentSurface(false);
+    if (!surface || !surface.newTaskReady || surface.composerText) throw new Error('新建任务输入框尚未清空，原草稿已保留在暂存');
+  } else {
+    surface = await readAutomationAgentSurface(false);
+    if (!surface || !surface.newTaskReady || surface.composerText) throw new Error('新建任务输入框尚未清空，原草稿已保留在暂存');
   }
-  if (!surface || surface.composerText) surface = await readAutomationAgentSurface(false);
-  if (!surface || !surface.newTaskReady || surface.composerText) throw new Error('新建任务输入框尚未清空，原草稿已保留在暂存');
   return boundWorkspace ? Object.assign({}, surface, { boundWorkspace, boundWorkspaceCwd }) : surface;
+}
+
+// 发送未被确认时（点击被吞 / 发送超时 / 被拒），首页输入框往往还留着本轮刚键入的
+// 那条自动化消息——WorkBuddy 在会话建好前一直保留草稿。不清掉的话，紧接着的切号会把
+// 它写进跨账号共享的首页草稿存储，下个账号页面恢复后弹出「原输入框草稿已保存到暂存」
+// 并卡住清空，整轮任务连环失败。这里只在输入框内容与本轮消息完全一致时清空（用户原有
+// 草稿在发送前已经暂存，绝不会被误删）。
+async function clearAutomationLeftoverMessage(expectedText) {
+  const expected = String(expectedText || '').replace(/[\uFEFF\u200B]+/g, '').trim();
+  if (!expected) return { skipped: true };
+  const readText = async () => {
+    const current = await readAutomationAgentSurface(false).catch(() => null);
+    if (!current || !current.newTaskReady || !current.hasComposer) return null;
+    return String(current.composerText || '').replace(/[\uFEFF\u200B]+/g, '').trim();
+  };
+  const before = await readText();
+  if (before === null || before !== expected) return { skipped: true, matched: false };
+  let cleared = false;
+  if (await storeClearAutomationComposer()) {
+    for (let attempt = 0; attempt < 12 && !cleared; attempt++) {
+      await sleep(100);
+      cleared = (await readText()) === '';
+    }
+  }
+  if (!cleared) cleared = !!(await keyClearAutomationComposer({}));
+  return { cleared, matched: true };
 }
 
 let automationAgentCreating = false;
@@ -13603,26 +13850,59 @@ async function sendStashToComposer(record) {
         var r = editors[i].getBoundingClientRect();
         if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.bottom > bestBottom) { ed = editors[i]; bestBottom = r.bottom; }
       }
-      if (!ed) return { ok: true, hasContent: false };
+      if (!ed) return { ok: true, hasContent: false, phase: '' };
       var clone = ed.cloneNode(true);
       clone.querySelectorAll('[data-slate-placeholder="true"],[data-slate-zero-width]').forEach(function(node){ node.remove(); });
       var editorText = ed.tagName === 'TEXTAREA' ? ed.value : (clone.innerText || clone.textContent || '');
-      return { ok: true, hasContent: (String(editorText || '').replace(/[\\uFEFF\\u200B\\u00A0]/g, '').trim().length > 0) || !!ed.querySelector('[data-contentblock]') };
+      // 官方 composer store 的 status.phase：点击发送后 WorkBuddy 先置 sending（并保留草稿直到
+      // 建会话成功）。切号后刚加载的页面主进程很慢，这一步可能持续数秒，必须与「点击被吞」区分。
+      var phase = '';
+      try {
+        var node = ed, up = 0;
+        for (; node && up < 20 && !phase; up++, node = node.parentElement) {
+          var fk = Object.keys(node).find(function(k){ return k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0; });
+          if (!fk) continue;
+          for (var f = node[fk], d = 0; f && d < 160; d++, f = f.return) {
+            var p = f.memoizedProps, st = p && p.store;
+            if (st && typeof st.getSnapshot === 'function' && st.api && typeof st.api.getDraft === 'function') {
+              var snap = st.getSnapshot();
+              phase = String(snap && snap.status && snap.status.phase || '');
+              break;
+            }
+          }
+        }
+      } catch (_) {}
+      return { ok: true, hasContent: (String(editorText || '').replace(/[\\uFEFF\\u200B\\u00A0]/g, '').trim().length > 0) || !!ed.querySelector('[data-contentblock]'), phase: phase };
     } catch (e) { return { ok: false, error: String(e) }; }
   })()`;
+  // 不能只看「2 秒内输入框是否清空」：click 之后 WorkBuddy 的 executeSend 会先置 phase=sending
+  // 并保留草稿（preserveDraftUntilSuccess），直到 createTask 建好会话才清空输入框。
+  // 切号后刚重载的页面 ServiceProxy / 主进程冷启动很慢（实测单次调用 ~1s、发送触发的
+  // workspaces.list 超过 2s），固定 2 秒窗口会把仍在进行的发送误判成失败，随后切号把草稿
+  // 遗留到下一个账号的首页（「原输入框草稿已保存到暂存」卡住的起点）。
+  // 因此：phase 仍是 sending 就继续等（最多 25 秒）；只有 phase 已回到 idle/error/'' 且
+  // 输入框仍有内容（连续约 1 秒）才认定点击未生效或发送被拒。
   let submitState = null;
-  for (let attempt = 0; attempt < 20; attempt++) {
+  let notSendingStreak = 0;
+  const submitDeadline = Date.now() + 25000;
+  while (Date.now() < submitDeadline) {
     if (record.guard) await record.guard();
     await new Promise((resolve) => setTimeout(resolve, 100));
     try {
       const response = await guardedSend('Runtime.evaluate', { expression: submittedComposerExpr, returnByValue: true });
       submitState = response.result && response.result.value;
-      if (submitState && submitState.ok && !submitState.hasContent) break;
+      if (submitState && submitState.ok) {
+        if (!submitState.hasContent) break;
+        if (submitState.phase === 'sending') { notSendingStreak = 0; continue; }
+        notSendingStreak += 1;
+        if (notSendingStreak >= 10) break;
+      }
     } catch (error) {
       if (!isRendererNavigationRace(error)) throw error;
     }
   }
   if (!submitState || !submitState.ok || submitState.hasContent) {
+    if (submitState && submitState.ok && submitState.phase === 'sending') throw new Error('发送仍在处理中（已等待 25 秒），输入框仍有内容；不会自动重发');
     throw new Error('输入框仍有内容，未确认发送；不会自动重发');
   }
   const result = { sent: true, textLen: text.length, itemCount: allItems.length, imagesRestored, imagesFailed, blocksRestored, blocksFailed };

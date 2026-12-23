@@ -22179,9 +22179,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     } catch (e) {}
 
     // 每次 WorkDaddy 启动（面板注入）都检查一次更新；结果通过关于页红点和更新卡片提示。
+    // 自动化切号会频繁重载页面：若不节流，每次页面就绪都强制过一遍更新源（实测 gitee 被限流 403）。
+    // 同一浏览器 10 分钟内只强制检查一次，其余只读 daemon 缓存状态。
     setBuildTimeout(function () {
       if (!lifecycle.alive()) return;
-      try { checkForUpdate(true); } catch (_) {}
+      try {
+        var UPDATE_STARTUP_KEY = 'workdaddy.update.startupCheckAt.' + PROFILE_ID;
+        var lastStartupCheck = 0;
+        try { lastStartupCheck = Number(localStorage.getItem(UPDATE_STARTUP_KEY)) || 0; } catch (_) {}
+        if (lastStartupCheck && Date.now() - lastStartupCheck < 10 * 60 * 1000) { checkForUpdate(false); return; }
+        try { localStorage.setItem(UPDATE_STARTUP_KEY, String(Date.now())); } catch (_) {}
+        checkForUpdate(true);
+      } catch (_) {}
     }, 1500);
 
     return { destroy: lifecycle.destroy, alive: lifecycle.alive };
@@ -23497,6 +23506,48 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     ideMenuDedupe.id = 'wbs-ide-menu-dedupe-style';
     ideMenuDedupe.textContent = 'li.genie-account-menu-item ~ li.genie-account-menu-item{display:none !important;}';
     (document.head || document.documentElement).appendChild(ideMenuDedupe);
+  }
+  // ===== WorkBuddy 启动骨架看门狗（最小化/隐藏窗口下摘不掉骨架的兜底）=====
+  // WorkBuddy 5.13+ 的 index.html 带一层 #skeleton-root 启动骨架，App 挂载后官方要经
+  // requestAnimationFrame 才会调 window.__removeSkeleton() 把它摘掉；窗口最小化/被隐藏时
+  // Chromium 暂停 rAF → 骨架永远摘不掉，25 秒后还会弹出全屏 #sk-overlay「启动失败/重启」
+  // （z-index 100000），把所有真实鼠标点击都挡在遮罩上（自动化发送点不到发送按钮）。
+  // 这里在 React 已挂载（#root 有内容）后兜底隐藏并移除骨架，不依赖 rAF。
+  if (/^workbuddy/i.test(String(PROFILE_ID || ''))) {
+    (function wbsSkeletonWatchdog() {
+      var startedAt = Date.now();
+      var mountedAt = 0;
+      var done = false;
+      function appMounted() {
+        var root = document.getElementById('root');
+        return !!(root && root.childElementCount > 0);
+      }
+      function dismissSkeleton(reason) {
+        var sk = document.getElementById('skeleton-root');
+        if (!sk) { done = true; return; }
+        try { if (typeof window.__removeSkeleton === 'function') window.__removeSkeleton({ animate: false }); } catch (_) {}
+        try {
+          var ov = document.getElementById('sk-overlay');
+          if (ov) ov.style.display = 'none';
+          sk.style.display = 'none';
+          if (sk.parentNode) sk.parentNode.removeChild(sk);
+        } catch (_) {}
+        done = !document.getElementById('skeleton-root');
+        try { window.__wbsSkeletonDismissed = { at: Date.now(), reason: reason }; } catch (_) {}
+      }
+      function tick() {
+        if (done) return;
+        if (Date.now() - startedAt > 180000) { done = true; return; }
+        if (!document.getElementById('skeleton-root')) { done = true; return; }
+        if (appMounted()) {
+          if (!mountedAt) mountedAt = Date.now();
+          // 挂载后先留 800ms 给官方自己的 rAF 摘除路径；还没摘（或隐藏窗口下永远等不到）就接管。
+          if (Date.now() - mountedAt >= 800) dismissSkeleton('mounted-without-removal');
+        }
+        if (!done) setTimeout(tick, 400);
+      }
+      setTimeout(tick, 300);
+    })();
   }
   start();
 

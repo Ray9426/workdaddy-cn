@@ -126,6 +126,31 @@ test('切换账号时客户端位与镜像位一起写', (t) => {
   assert.equal(out.liveAuthFile, path.join(root, '.workbuddy', 'auth', 'workbuddy-desktop.info'));
 });
 
+test('切换账号时两处登录位的退出标记一起清（否则 5.13 客户端停在登录欢迎页）', (t) => {
+  const root = isolatedRoot(t);
+  const out = runProbe(t, root, PRELUDE + `
+    fs.mkdirSync(path.join(dataDir, 'accounts'), { recursive: true });
+    write(path.join(dataDir, 'accounts', 'tgt0003.info'), authJson('tgt0003', '目标'));
+    write(mirrorFile, authJson('old0003', '旧号'));
+    write(liveFile, authJson('old0003', '旧号'));
+    // 客户端在客户端位写登出标记；老逻辑只清扩展目录那处，切完号客户端仍按未登录取。
+    write(liveFile + '.logged-out', '{"loggedOut":true}');
+    write(mirrorFile + '.logged-out', '{"loggedOut":true}');
+    const lib = require(LIB);
+    const result = lib.switchTo(dataDir, 'tgt0003', () => {});
+    console.log(JSON.stringify({
+      live: uidOf(liveFile),
+      liveMarker: fs.existsSync(liveFile + '.logged-out'),
+      mirrorMarker: fs.existsSync(mirrorFile + '.logged-out'),
+      liveAuthWritten: result.liveAuthWritten === true,
+    }));
+  `);
+  assert.equal(out.live, 'tgt0003');
+  assert.equal(out.liveAuthWritten, true);
+  assert.equal(out.liveMarker, false, '客户端位登出标记必须清掉，否则 WorkBuddy 5.13 忽略刚写入的登录文件');
+  assert.equal(out.mirrorMarker, false, '扩展目录登出标记保持原有清理行为');
+});
+
 test('客户端登录目录不存在时保持旧行为，只写镜像位且不报错', (t) => {
   const root = isolatedRoot(t);
   const out = runProbe(t, root, PRELUDE + `
