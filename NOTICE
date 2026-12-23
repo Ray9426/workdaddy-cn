@@ -81,6 +81,34 @@ https://github.com/Ray9426/workdaddy-cn (WorkBuddy domestic edition only):
 - Added regression tests for the fallback-message classifier and the rotation
   guard (282 tests / 32 files total).
 
+Modifications made on 2026-12-23 by the maintainer of
+https://github.com/Ray9426/workdaddy-cn (WorkBuddy domestic edition only):
+- Fixed automation tasks hanging at startup with the composer draft saved to
+  the stash on WorkBuddy 5.13.2: the startup skeleton overlay (#skeleton-root /
+  #sk-overlay) was only removed by requestAnimationFrame, which pauses in a
+  minimized or hidden window, so CDP clicks never reached the send button. The
+  injected script now dismisses a lingering skeleton overlay through a watchdog,
+  the daemon dismisses it again right before sending and exposes
+  skeletonBlocking in the surface, and automation waits use a MessageChannel
+  task (yieldTask) instead of throttled timers; model selection waits for its
+  popover to unmount.
+- Fixed account switching stopping at the login welcome page: switchTo now
+  retires the .logged-out marker in the client auth directory as well as in the
+  extension mirror.
+- Fixed client process detection for versioned WorkBuddy installs
+  (versions\<ver>\WorkBuddy-app.exe): resolve the newest versioned *-app.exe,
+  decode PowerShell output as UTF-8, allow workbuddy-app.exe and
+  workbuddyai-app.exe in the native process query, and wait for CDP to
+  reconnect in reloadWorkBuddyPage before switching accounts.
+- Marked accounts whose server refresh token was revoked (invalid_grant) as
+  invalid in /api/accounts based on a persisted revoked record that expires
+  once the account signs in again.
+- Throttled the page-ready startup update check to one forced request per 10
+  minutes per profile; other page loads only read the cached result.
+- Added regression tests for the send confirmation and skeleton overlay, the
+  versioned install resolution and the revoked token state (299 tests / 35
+  files total).
+
 This program is licensed under the GNU Affero General Public License v3.0 or
 later (AGPL-3.0-or-later). The original upstream license notice is preserved
 in LICENSE; the full GNU AGPL v3 text is in LICENSE.AGPL-3.0.txt.
