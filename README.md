@@ -189,7 +189,7 @@ WORKDADDY_BUILD_PROFILE=codedaddycn bash scripts/build-win-zip.sh
 ```
 
 - `scripts/` 是唯一改动面；`release/` 是产物目录，不要直接改里面的脚本当作修复
-- 测试文件（`scripts/test/*.test.js`）纳入版本控制；当前基线：**299 项测试 / 35 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖，`check-test-inventory.js` 会直接拦下
+- 测试文件（`scripts/test/*.test.js`）纳入版本控制；当前基线：**304 项测试 / 36 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖，`check-test-inventory.js` 会直接拦下
 - 推送任意分支或 PR：只做源码语法、版本一致性、构建矩阵、测试清单、PowerShell 解析、全部单元测试与 Go 启动器测试，不发布
 - GitHub Release 通过手动运行 `Windows Release` 工作流触发；当前对外发布只含 WorkBuddy 国内版便携包与 `SHA256SUMS.txt`
 - 版本号三处同步：`scripts/daemon.js` 的 `DAEMON_VERSION` + `DAEMON_BUILD_ID`、本 README 的当前版本行与构建示例、`scripts/check-release-config.js` 校验

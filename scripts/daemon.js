@@ -5028,24 +5028,31 @@ function resolveWorkBuddyBinary() {
 function runCommand(command, args, options = {}) {
   return new Promise((resolve) => {
     const timeoutMs = Number(options.timeoutMs) || 0;
+    const captureStdout = options.captureStdout === true;
     const spawnOptions = { ...options };
     delete spawnOptions.timeoutMs;
+    delete spawnOptions.captureStdout;
     let settled = false;
     let timer = null;
+    let stdout = '';
     const finish = (result) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      resolve(result);
+      resolve(captureStdout ? { ...result, stdout } : result);
     };
     let child;
     try {
-      child = spawn(command, args, { stdio: 'ignore', windowsHide: true, ...spawnOptions });
+      child = spawn(command, args, { stdio: captureStdout ? ['ignore', 'pipe', 'ignore'] : 'ignore', windowsHide: true, ...spawnOptions });
     } catch (e) {
       return finish({ code: null, error: e });
     }
+    if (captureStdout && child.stdout) {
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => { stdout += chunk; });
+    }
     child.on('error', (error) => finish({ code: null, error }));
-    child.on('exit', (code, signal) => finish({ code, signal, error: null }));
+    child.on(captureStdout ? 'close' : 'exit', (code, signal) => finish({ code, signal, error: null }));
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
         try { child.kill(); } catch (_) {}
@@ -5056,33 +5063,120 @@ function runCommand(command, args, options = {}) {
 }
 
 // Windows 的 WorkBuddy 可能记住“最小化到托盘”状态；重启后显式恢复主窗口，避免只看到托盘图标。
-async function restoreWorkBuddyWindow(pid) {
-  if (!IS_WIN || !pid) return false;
-  const source = [
-    'using System;',
-    'using System.Runtime.InteropServices;',
-    'public static class WorkDaddyWindowBridge {',
-    '  delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);',
-    '  [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);',
-    '  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
-    '  [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hWnd, int command);',
-    '  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);',
-    '  public static void Restore(uint targetPid) {',
-    '    EnumWindows((hWnd, lParam) => { uint owner; GetWindowThreadProcessId(hWnd, out owner);',
-    '      if (owner == targetPid) { ShowWindowAsync(hWnd, 9); SetForegroundWindow(hWnd); return false; }',
-    '      return true; }, IntPtr.Zero);',
-    '  }',
-    '}',
-  ].join('\n');
-  const command = `Add-Type -TypeDefinition @'\n${source}\n'@; [WorkDaddyWindowBridge]::Restore(${Number(pid)})`;
+// 2026-12-24：关闭主窗口后 WorkBuddy 进程驻留托盘（主窗口隐藏、CDP 仍连接），双击 WorkDaddy 快捷方式
+// 在 launcher 的「已在 CDP 模式」分支只注入组件就退出 → 窗口一直不出现（用户看到「双击打不开」）。
+// 该分支现调用 POST /api/client/show-window 恢复并置前主窗口；同一窗口桥也供切换账号重启后按 pid 恢复。
+// __wbsWindowBridgeBlockStart
+const WORKBUDDY_WINDOW_BRIDGE_SOURCE = [
+  'using System;',
+  'using System.Collections.Generic;',
+  'using System.Runtime.InteropServices;',
+  'using System.Text;',
+  'public static class WorkDaddyWindowBridge {',
+  '  delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);',
+  '  [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left; public int Top; public int Right; public int Bottom; }',
+  '  [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);',
+  '  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
+  '  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);',
+  '  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);',
+  '  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);',
+  '  [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hWnd, int command);',
+  '  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);',
+  '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, StringBuilder text, int max);',
+  '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);',
+  '  static bool IsMainWindow(IntPtr hWnd) {',
+  '    var cls = new StringBuilder(128); GetClassName(hWnd, cls, cls.Capacity);',
+  '    if (cls.ToString() != "Chrome_WidgetWin_1") return false;',
+  '    var title = new StringBuilder(256); GetWindowText(hWnd, title, title.Capacity);',
+  '    return title.Length > 0;',
+  '  }',
+  '  public static string Restore(uint[] pids) {',
+  '    var targets = new HashSet<uint>(pids);',
+  '    IntPtr best = IntPtr.Zero; int bestScore = -1;',
+  '    EnumWindows((hWnd, lParam) => {',
+  '      uint owner; GetWindowThreadProcessId(hWnd, out owner);',
+  '      if (!targets.Contains(owner) || !IsMainWindow(hWnd)) return true;',
+  '      RECT rect; int width = 0; int height = 0;',
+  '      if (GetWindowRect(hWnd, out rect)) { width = rect.Right - rect.Left; height = rect.Bottom - rect.Top; }',
+  '      int score = (IsWindowVisible(hWnd) ? 100000000 : 0) + (width > 0 && height > 0 ? width * height : 0);',
+  '      if (score > bestScore) { best = hWnd; bestScore = score; }',
+  '      return true;',
+  '    }, IntPtr.Zero);',
+  '    if (best == IntPtr.Zero) return "restored=0 visible=0";',
+  '    bool iconic = IsIconic(best);',
+  '    bool visible = IsWindowVisible(best);',
+  '    if (iconic) ShowWindowAsync(best, 9);',
+  '    else if (!visible) ShowWindowAsync(best, 5);',
+  '    SetForegroundWindow(best);',
+  '    System.Threading.Thread.Sleep(250);',
+  '    return (IsWindowVisible(best) && !IsIconic(best)) ? "restored=1 visible=1" : "restored=0 visible=0";',
+  '  }',
+  '}',
+].join('\n');
+
+function normalizeWindowPids(pids) {
+  return (Array.isArray(pids) ? pids : [pids])
+    .map((value) => Number(value))
+    .filter((value) => Number.isInteger(value) && value > 0);
+}
+
+function buildRestoreWorkBuddyWindowCommand(pids) {
+  const targets = normalizeWindowPids(pids);
+  if (!targets.length) return '';
+  return `Add-Type -TypeDefinition @'\n${WORKBUDDY_WINDOW_BRIDGE_SOURCE}\n'@; [WorkDaddyWindowBridge]::Restore([uint32[]]@(${targets.join(',')}))`;
+}
+
+// 按已验证的 WorkBuddy 可执行文件路径找到正在运行的进程 PID，再调用同一窗口桥恢复主窗口。
+function buildShowRunningWorkBuddyWindowCommand(binary) {
+  const escaped = String(binary || '').replace(/'/g, "''");
+  const names = [...PROFILE_BINARY_NAMES]
+    .map((name) => String(name).replace(/\.exe$/i, ''))
+    .map((name) => "'" + name.replace(/'/g, "''") + "'")
+    .join(',');
+  return `Add-Type -TypeDefinition @'\n${WORKBUDDY_WINDOW_BRIDGE_SOURCE}\n'@; `
+    + `$procs=@(Get-Process -Name @(${names}) -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($_.Path -ieq '${escaped}') }); `
+    + `if($procs.Count -eq 0){ 'restored=0 reason=not-running'; exit 0 }; `
+    + `[WorkDaddyWindowBridge]::Restore([uint32[]]@($procs | ForEach-Object { [uint32]$_.Id }))`;
+}
+// __wbsWindowBridgeBlockEnd
+
+async function runWindowBridgePowerShell(command, label) {
   const encoded = Buffer.from(command, 'utf16le').toString('base64');
-  const result = await runCommand('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], { timeoutMs: 10000 });
+  const result = await runCommand('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], { timeoutMs: 12000, captureStdout: true });
   if (result.error || result.code !== 0) {
-    log('[relaunch] 恢复 WorkBuddy 窗口失败: ' + (result.error ? result.error.message : 'powershell exit ' + result.code));
-    return false;
+    const reason = result.error ? result.error.message : 'powershell exit ' + result.code;
+    log(`${label} 恢复 WorkBuddy 窗口失败: ` + reason);
+    return { ok: false, restored: false, error: reason };
   }
-  log('[relaunch] 已恢复并置前 WorkBuddy 窗口');
-  return true;
+  const output = String(result.stdout || '').trim();
+  const restored = /(?:^|\s)restored=1(?:\s|$)/.test(output);
+  if (restored) log(`${label} 已恢复并置前 WorkBuddy 窗口`);
+  else log(`${label} 未恢复 WorkBuddy 窗口: ${output || 'no output'}`);
+  return { ok: true, restored, detail: output.slice(0, 120) };
+}
+
+// 切换账号 / 启动后按已知 PID 恢复主窗口（兼容单个 pid）。
+async function restoreWorkBuddyWindow(pids, label = '[relaunch]') {
+  if (!IS_WIN) return false;
+  const command = buildRestoreWorkBuddyWindowCommand(pids);
+  if (!command) return false;
+  const result = await runWindowBridgePowerShell(command, label);
+  return result.restored;
+}
+
+let showRunningWindowInFlight = null;
+// POST /api/client/show-window：WorkBuddy 已在 CDP 模式但主窗口隐藏（驻留托盘）时恢复并置前。
+function showRunningWorkBuddyWindow() {
+  if (!IS_WIN) return Promise.resolve({ ok: true, restored: false, skipped: true });
+  if (showRunningWindowInFlight) return showRunningWindowInFlight;
+  showRunningWindowInFlight = (async () => {
+    let binary = null;
+    try { binary = resolveWorkBuddyBinary(); } catch (e) { log('[window] 解析 WorkBuddy 路径失败: ' + e.message); }
+    if (!binary) return { ok: false, restored: false, error: '未找到可验证的 WorkBuddy 可执行文件' };
+    const command = buildShowRunningWorkBuddyWindowCommand(binary);
+    return runWindowBridgePowerShell(command, '[window]');
+  })().finally(() => { showRunningWindowInFlight = null; });
+  return showRunningWindowInFlight;
 }
 
 function verifiedWindowsWorkBuddyProcesses(binary) {
@@ -15176,6 +15270,15 @@ function handleApi(req, res) {
       log('[cdp] 用户通过一键恢复重启了客户端，等待调试端口恢复');
       return json(res, 202, { ok: true, pending: true });
     })().catch((e) => json(res, 500, { ok: false, error: String((e && e.message) || e) }));
+  }
+
+  // 双击 WorkDaddy 快捷方式时，WorkBuddy 可能已在 CDP 模式但主窗口被关闭（驻留托盘、窗口隐藏）：
+  // launcher 的「已在 CDP 模式」分支调用本接口恢复并置前主窗口；只显示窗口，不重启客户端、不改登录态。
+  if (req.method === 'POST' && p === '/api/client/show-window') {
+    return showRunningWorkBuddyWindow().then(
+      (result) => json(res, 200, { ok: true, ...result }),
+      (e) => json(res, 500, { ok: false, restored: false, error: String((e && e.message) || e) })
+    );
   }
 
   // The existing local API authorization gate requires the current profile token.

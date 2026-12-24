@@ -108,6 +108,9 @@ const CDP_STARTUP_TIMEOUT_MS = 60000;
 // Electron/ShellExecute 冷启动可能超过 5 秒；过早换端口会让首个实例与重试实例发生单实例冲突。
 const CDP_PORT_RETRY_GRACE_MS = 15000;
 const INJECT_REQUEST_TIMEOUT_MS = 5000;
+// daemon 的 /api/client/show-window 会启动一次 PowerShell 窗口桥（按已验证路径找进程并恢复主窗口），
+// 首次调用可能包含路径解析，预算给足但不无限等待；失败不阻塞注入。
+const SHOW_WINDOW_REQUEST_TIMEOUT_MS = 12000;
 // daemon 的 /api/status 可能等待后台客户端进程枚举（Windows 上旧实现曾达数秒）。
 // 启动器的 UI 端口发现与 daemon 状态读取必须容忍这种慢响应：预算过短会把仍在
 // 监听的 daemon 误判为不存在，进而误选备用端口并以「daemon 未绑定当前 UI 端口」
@@ -1445,6 +1448,23 @@ async function injectNowOrPending() {
   return true;
 }
 
+// WorkBuddy 关闭主窗口后进程驻留托盘（主窗口隐藏、CDP 仍连着）；「已在 CDP 模式」分支如果只注入
+// 组件就退出，用户双击快捷方式看不到任何窗口。这里让 daemon 恢复并置前 WorkBuddy 主窗口。
+async function showWorkBuddyWindowNow() {
+  const response = await httpPost(UI_PORT, '/api/client/show-window', SHOW_WINDOW_REQUEST_TIMEOUT_MS, localApiHeaders());
+  if (!response) { log('[window] 恢复 WorkBuddy 主窗口请求超时'); return false; }
+  let payload = null;
+  try { payload = JSON.parse(response.body || '{}'); } catch (_) {}
+  if (response.status === 200 && payload && payload.ok === true && payload.restored === true) {
+    log('[window] 已恢复并置前 WorkBuddy 主窗口');
+    return true;
+  }
+  if (response.status === 404) { log('[window] daemon 无窗口恢复接口，跳过'); return false; }
+  const reason = (payload && (payload.error || payload.detail)) || ('HTTP ' + response.status);
+  log('[window] 未恢复 WorkBuddy 主窗口: ' + reason);
+  return false;
+}
+
 function hasElevatedSessionConsent() {
   try {
     return runNativeHelper([
@@ -1944,6 +1964,7 @@ async function nativeStartupMain() {
   await ensureDaemonNative(nodeBin);
 
   if (await isWorkBuddyCdp()) {
+    await showWorkBuddyWindowNow();
     await injectNowOrPending();
     log('WorkBuddy 已在 CDP 模式，组件注入已请求');
     return 0;
@@ -1986,6 +2007,7 @@ async function nativeStartupMain() {
     return 3;
   }
   await sleep(1200);
+  await showWorkBuddyWindowNow();
   await injectNowOrPending();
   log('WorkBuddy 已由原生入口启动，组件注入已请求');
   return 0;
@@ -2058,6 +2080,7 @@ if (require.main === module && process.argv.includes('--discover')) {
 
   // 已在 CDP 模式 → 幂等注入
   if (await isWorkBuddyCdp()) {
+    await showWorkBuddyWindowNow();
     if (!(await injectNowOrPending())) process.exit(0);
     log('WorkBuddy 已在调试模式（端口 ' + CDP_PORT + '），组件已注入');
     console.log(WBS_BRAND + '：WorkBuddy 已在调试模式，组件已注入 ✓');
@@ -2084,6 +2107,7 @@ if (require.main === module && process.argv.includes('--discover')) {
   const ok = await waitForWorkBuddyCdp(wb);
   if (ok) {
     await sleep(1500);
+    await showWorkBuddyWindowNow();
     if (!(await injectNowOrPending())) process.exit(0);
     log('WorkBuddy 已启动（调试模式），组件已注入');
     console.log(WBS_BRAND + '：WorkBuddy 已启动（调试模式），组件已注入 ✓');
