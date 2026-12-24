@@ -109,6 +109,31 @@ https://github.com/Ray9426/workdaddy-cn (WorkBuddy domestic edition only):
   versioned install resolution and the revoked token state (299 tests / 35
   files total).
 
+Modifications made on 2026-12-24 by the maintainer of
+https://github.com/Ray9426/workdaddy-cn (WorkBuddy domestic edition only):
+- Fixed the desktop shortcut doing nothing after the main window was closed:
+  WorkBuddy keeps running in the tray with its window hidden, and the launcher
+  used to inject only without restoring it. Added a window bridge in the daemon
+  (POST /api/client/show-window, Restore + SetForegroundWindow by verified PID)
+  and the launcher now calls it before injecting.
+- Fixed OAuth login being ignored on the first attempt: the login dialog's
+  transparent modal mask covered the whole panel, so clicking any empty area
+  closed the dialog and cancelled the token polling loop while the browser went
+  on to show "login succeeded". The mask no longer closes the dialog (only the
+  cancel button does), the waiting copy explains that "last used account" can be
+  picked in the browser, and oauthPollOnce gained a concurrency guard and
+  diagnostic logs.
+- Sped up cold account switching from ~46s to ~15s: wait for client exit with a
+  PID liveness probe (up to 8s for a graceful quit instead of spawning
+  PowerShell every 200ms), reuse one verified process snapshot per pass, skip
+  re-validation for PIDs that already exited in the force pass, restore the
+  window in the background with a single polling helper instead of five
+  blocking sleep rounds, roll back the shared persona projection when the cold
+  quit fails, and recognize the localized Chinese CIM "not found" error without
+  swallowing "path not found".
+- Added regression tests for window restore, switch speed, persona rollback,
+  the login dialog guard and the OAuth poll logs (312 tests / 37 files total).
+
 This program is licensed under the GNU Affero General Public License v3.0 or
 later (AGPL-3.0-or-later). The original upstream license notice is preserved
 in LICENSE; the full GNU AGPL v3 text is in LICENSE.AGPL-3.0.txt.

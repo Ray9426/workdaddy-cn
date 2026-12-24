@@ -17,7 +17,7 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 
 **来源（不是原创）**：WorkDaddy 原项目仓库已不可用，源码由社区从本机安装版 **1.2.23** 完整重建；本仓在其社区重建版本上接手，独立维护、发现即修、按 bug 出修复版。版权与许可沿用 AGPL-3.0-or-later，原始版权声明见 `LICENSE`，每一版改了什么记在 `NOTICE`。
 
-- 当前版本：`5.2.8`（`DAEMON_BUILD_ID = release-5.2.8-automation-stuck-fix`）
+- 当前版本：`5.2.9`（`DAEMON_BUILD_ID = release-5.2.9-login-switch-fix`）
 - 技术栈：纯 Node.js + 浏览器 JavaScript，无构建期打包，运行时只依赖 `ws`
 - 平台：Windows 10/11 x64（当前维护重点；macOS / Linux 脚本保留）
 
@@ -59,6 +59,7 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 - **低负载模式** —— 手动开启后停用毛玻璃、注入层动画与视频壁纸，并降低后台轮询频率
 - **面板性能** —— 侧边栏分组接口 15 秒缓存，写操作立即失效，页面隐藏时暂停轮询
 - **跨产品体验对齐** —— CodeDaddy 面板跟随宿主深浅色、页面操作走 IDE CDP 回落；滚动条统一为 6px 圆角
+- **关闭桌面窗口后双击打不开** —— WorkBuddy 关闭主窗口后驻留托盘且主窗口隐藏，快捷方式检测到已在 CDP 模式就只注入不恢复窗口；现在先调 `/api/client/show-window` 把隐藏主窗口恢复并置前
 
 ---
 
@@ -78,6 +79,8 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 - **切号后停在登录欢迎页** —— WorkBuddy 5.13 在客户端目录写 `.logged-out` 退出标记，旧版切号只清扩展目录那份；现在两处一起清
 - **5.13 版本化安装进程识别** —— 运行中的 `versions\<版本>\WorkBuddy-app.exe` 不再被判为「另一安装目录」，并加入进程允许名单，冷切换与自动刷新窗口恢复
 - **吊销账号仍显示有效** —— 服务端 refresh token 已吊销（`invalid_grant`）的账号在账号页标记失效，重新登录后自动恢复
+- **无感登录第一遍不识别** —— 登录弹窗的透明遮罩覆盖整个面板，等待期间点到空白就关掉弹窗并中止轮询，浏览器随后显示「登录成功」也不会入库；现在只有「取消」按钮能关弹窗，文案提示在浏览器点「上次登录」即可，轮询补并发守卫与诊断日志
+- **切号慢** —— 冷切换约 46s → 约 15s：等待退出改 PID 探活（最多 8s 等客户端优雅退出，不再每 200ms 冷启 PowerShell），每轮只用一次已验证快照，强制退出跳过已死 PID 的复验，重启后的窗口恢复改后台单次轮询不阻塞接口；冷退出失败会回滚已应用的共享个性化投影，中文系统 CIM 的「找不到」不再被误判为进程枚举不完整
 
 ### 界面与运行时
 
@@ -116,7 +119,7 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 
 ### Windows 便携版
 
-从 [Releases 页](https://github.com/Ray9426/workdaddy-cn/releases) 下载最新版本（当前 **v5.2.8**）的 `WorkDaddy-Portable-5.2.8.zip`，解压到任意目录：
+从 [Releases 页](https://github.com/Ray9426/workdaddy-cn/releases) 下载最新版本（当前 **v5.2.9**）的 `WorkDaddy-Portable-5.2.9.zip`，解压到任意目录：
 
 1. 先退出 WorkBuddy 客户端与旧版 WorkDaddy（运行目录里的 `Stop-WorkDaddy.cmd`）
 2. 解压覆盖到程序目录（首次安装则解压到新目录即可）
@@ -182,7 +185,7 @@ node scripts/check-release-config.js
 node --test --test-timeout=120000 scripts/test/*.test.js
 
 # 四个产品全量构建（需要 Git Bash、Inno Setup 6、Python、Go）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.8
+powershell -File scripts/build-win-release.ps1 -Version 5.2.9
 
 # 只打一个产品的便携包（不清理 release/，避免删掉其它产品的产物）
 WORKDADDY_BUILD_PROFILE=codedaddycn bash scripts/build-win-zip.sh
