@@ -3204,6 +3204,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '已关闭：WorkBuddy 需要决策时可能改用文本询问': 'Disabled: WorkBuddy falls back to text prompts when a decision is needed',
     '已应用壁纸「': 'Wallpaper applied: “', '已删除当前壁纸（背景保留不变）': 'Current wallpaper deleted (background unchanged)',
     '已在系统浏览器打开授权页，扫码确认后会自动切换到新账号...': 'Authorization page opened in your system browser; after scanning, it will switch to the new account automatically...',
+    '已在系统浏览器打开授权页：按页面提示登录（若出现「选择登录账号」点「上次登录」即可）；登录成功后会自动识别并切换，请不要关闭本弹窗': 'Authorization page opened in your system browser. Complete sign-in as prompted (if an account picker appears, choose “Last sign-in”); it will be detected and switched automatically — please keep this dialog open.',
     '授权成功，但未获取到新账号 UID，请关闭后重试': 'Authorization succeeded, but the new account UID was not obtained; please close and retry',
     '授权成功，正在切换到「': 'Authorization successful; switching to “', '已登录并切换到「': 'Logged in and switching to “',
     '账号已授权，但自动切换失败：': 'Account authorized, but auto-switch failed:',
@@ -15634,7 +15635,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       (panel || root).appendChild(mask);
       var body = mask.querySelector('#wbs-login-body');
       mask.querySelector('#wbs-login-cancel').addEventListener('click', function () { closeLoginModal(mask); });
-      mask.addEventListener('click', function (ev) { if (ev.target === mask) closeLoginModal(mask); });
+      // 遮罩是透明的整面板热区：点面板任意空白处都会点到 mask。无感登录要等用户在浏览器完成
+      // 授权（可能几十秒），误点 mask 会把正在进行的轮询一起取消、浏览器显示「登录成功」也不会被识别。
+      // 因此登录弹窗只允许通过「取消」按钮显式关闭，不再支持点遮罩关闭。
 
       var options = mask.querySelectorAll('.wbs-login-option');
       var syncSelected = function () {
@@ -15696,9 +15699,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ url: r.verificationUri }),
           }).catch(function () {});
+          var titleEl = mask.querySelector('#wbs-login-modal-title');
+          if (titleEl) titleEl.textContent = '无感登录';
           var el = statusEl();
           if (el) {
-            el.textContent = '已在系统浏览器打开授权页，扫码确认后会自动切换到新账号...';
+            el.textContent = '已在系统浏览器打开授权页：按页面提示登录（若出现「选择登录账号」点「上次登录」即可）；登录成功后会自动识别并切换，请不要关闭本弹窗';
           }
           var poll = function () {
             if (cancelled) return;
@@ -15710,7 +15715,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                   var uid = String(p.result.uid || '').trim();
                   if (!uid) {
                     var missingUidEl = statusEl();
-                    if (missingUidEl) missingUidEl.textContent = '授权成功，但未获取到新账号 UID，请关闭后重试';
+                    if (missingUidEl) missingUidEl.textContent = '授权成功，但未获取到新账号 UID；请点「取消」后重试';
                     return;
                   }
                   var switchingEl = statusEl();
@@ -15739,7 +15744,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                     });
                 } else {
                   var errEl = statusEl();
-                  if (errEl) errEl.textContent = p.error || '登录失败，请关闭后重试';
+                  if (errEl) errEl.textContent = (p.error || '登录失败') + '；请点「取消」后重试';
                 }
               })
               .catch(function (e) {

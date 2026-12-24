@@ -139,7 +139,8 @@ function ConvertTo-WorkDaddyProcessRecord {
 function Test-CimProcessDisappearedError {
   param([Parameter(Mandatory = $true)]$ErrorRecord)
   $text = [string]$ErrorRecord.Exception + ' ' + [string]$ErrorRecord
-  return $text -match '(?i)(0x80041002|ObjectNotFound|not found|不存在)'
+  # 中文系统上 CIM 的 not found 会本地化成「找不到」（不能把 Resolve-Path 的「找不到路径」当进程消失）。
+  return $text -match '(?i)(0x80041002|ObjectNotFound|not found|不存在|找不到(?!路径))'
 }
 
 function ConvertTo-WorkDaddyProcessRecordIfPresent {

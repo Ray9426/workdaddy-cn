@@ -2739,6 +2739,7 @@ async function oauthPollOnce(loginId) {
   const info = oauthStates.get(loginId);
   if (!info) return { done: true, error: '登录请求不存在或已过期' };
   if (info.done) return { done: true, result: info.result, error: info.error };
+  if (info.fetching) return { done: false };
   if (Date.now() > info.expiresAt) {
     info.done = true;
     info.error = '登录超时，请重新发起';
@@ -2754,22 +2755,35 @@ async function oauthPollOnce(loginId) {
   const data = tokenResp.data || {};
   const accessToken = data.accessToken || data.access_token || '';
   if (!accessToken) return { done: false };
+  if (info.fetching) return { done: false };
+  info.fetching = true;
 
-  // 已授权：拉取账号信息并入库
-  const accHeaders = { Authorization: `Bearer ${accessToken}` };
-  if (data.domain) accHeaders['X-Domain'] = data.domain;
-  const accResp = await httpJson(
-    `${WB_API_ENDPOINT}${WB_API_PREFIX}/login/account?state=${encodeURIComponent(info.state)}`,
-    'GET',
-    null,
-    accHeaders
-  );
+  // 已授权：拉取账号信息并入库（失败原因写日志，便于排查「浏览器登录成功但没入库」）
+  log(`[oauth] 授权已确认，正在拉取账号信息 loginId=${loginId}`);
+  let accResp;
+  try {
+    const accHeaders = { Authorization: `Bearer ${accessToken}` };
+    if (data.domain) accHeaders['X-Domain'] = data.domain;
+    accResp = await httpJson(
+      `${WB_API_ENDPOINT}${WB_API_PREFIX}/login/account?state=${encodeURIComponent(info.state)}`,
+      'GET',
+      null,
+      accHeaders
+    );
+  } catch (e) {
+    // 网络类失败不锁死登录请求：返回 502 让面板下一轮继续轮询（此刻 token 已就绪，重试即可）。
+    log(`[oauth] 拉取账号信息失败 loginId=${loginId}: ${(e && e.message) || e}`);
+    throw e;
+  } finally {
+    info.fetching = false;
+  }
   const accData = (accResp && accResp.data) || {};
   info.done = true;
   try {
     info.result = saveSeamlessAccount(data, accData);
   } catch (e) {
     info.error = e.message;
+    log(`[oauth] 保存无感登录账号失败 loginId=${loginId}: ${e.message}`);
   }
   scheduleOAuthStateCleanup(loginId);
   return { done: true, result: info.result, error: info.error };
@@ -3410,14 +3424,23 @@ async function switchAccountForProfile(uid) {
     // [wd-cold-switch] WorkBuddy 5.13 的账号在客户端内存里，只在启动时读登录文件；
     // 客户端在跑的时候改文件既不生效、退出时还可能把旧账号写回去。所以这里做冷切换：
     // 先确认客户端退出 → 写登录位 → 再带 CDP 参数拉起。失败则把客户端拉回来并如实报错。
+    // 直接复用 quitWorkBuddy 内部的已验证快照判断客户端是否在跑（只枚举一次），
+    // 不再先调 safeClientRunning 重复冷启 PowerShell 做 CIM 枚举（单次实测 2–6s）。
     let clientStopped = false;
-    let clientRunning = null;
-    try { clientRunning = safeClientRunning(); } catch (_) { clientRunning = null; }
-    if (clientRunning === true) {
-      log(`[switch] 切换前冷退出客户端 (目标 ${uid})`);
-      await quitWorkBuddy();
-      clientStopped = true;
+    let quitResult;
+    try {
+      quitResult = await quitWorkBuddy({
+        onWillQuit: () => log(`[switch] 切换前冷退出客户端 (目标 ${uid})`),
+      });
+    } catch (error) {
+      // 冷退出失败时登录位还没动：把已应用的共享个性化投影回滚，避免 settings.activeUid
+      // 指向目标账号、实际账号没切过去，之后每次切号都报「当前账号已变化」。
+      if (sharing && sharing.rollback) {
+        try { sharing.rollback(); } catch (rollbackError) { log(`[switch] 回滚共享个性化失败: ${rollbackError.message}`); }
+      }
+      throw error;
     }
+    clientStopped = !!(quitResult && quitResult.wasRunning);
     let result;
     try { result = await switchTo(DATA_DIR, uid, log); }
     catch (error) {
@@ -5126,6 +5149,18 @@ function buildRestoreWorkBuddyWindowCommand(pids) {
   return `Add-Type -TypeDefinition @'\n${WORKBUDDY_WINDOW_BRIDGE_SOURCE}\n'@; [WorkDaddyWindowBridge]::Restore([uint32[]]@(${targets.join(',')}))`;
 }
 
+// 重启后主窗口可能晚于进程启动才创建：在同一个 PowerShell 进程里轮询等待并置前，
+// 只编译一次窗口桥，避免旧实现 5 轮 × (sleep 1s + 冷启 PowerShell) 阻塞切换接口约 13s。
+function buildWaitRestoreWorkBuddyWindowCommand(pids, timeoutMs = 8000) {
+  const targets = normalizeWindowPids(pids);
+  if (!targets.length) return '';
+  const ms = Math.max(500, Math.min(20000, Math.trunc(Number(timeoutMs)) || 8000));
+  return `Add-Type -TypeDefinition @'\n${WORKBUDDY_WINDOW_BRIDGE_SOURCE}\n'@; `
+    + `$deadline=(Get-Date).AddMilliseconds(${ms}); `
+    + `do { $r=[WorkDaddyWindowBridge]::Restore([uint32[]]@(${targets.join(',')})); `
+    + `if($r -like 'restored=1*'){ $r; exit 0 }; Start-Sleep -Milliseconds 250 } while((Get-Date) -lt $deadline); $r`;
+}
+
 // 按已验证的 WorkBuddy 可执行文件路径找到正在运行的进程 PID，再调用同一窗口桥恢复主窗口。
 function buildShowRunningWorkBuddyWindowCommand(binary) {
   const escaped = String(binary || '').replace(/'/g, "''");
@@ -5159,6 +5194,15 @@ async function runWindowBridgePowerShell(command, label) {
 async function restoreWorkBuddyWindow(pids, label = '[relaunch]') {
   if (!IS_WIN) return false;
   const command = buildRestoreWorkBuddyWindowCommand(pids);
+  if (!command) return false;
+  const result = await runWindowBridgePowerShell(command, label);
+  return result.restored;
+}
+
+// 重启客户端后等待主窗口出现再恢复（单次 PowerShell 内轮询），供后台异步调用。
+async function restoreWorkBuddyWindowWhenReady(pids, label = '[relaunch]', timeoutMs = 8000) {
+  if (!IS_WIN) return false;
+  const command = buildWaitRestoreWorkBuddyWindowCommand(pids, timeoutMs);
   if (!command) return false;
   const result = await runWindowBridgePowerShell(command, label);
   return result.restored;
@@ -5264,42 +5308,78 @@ async function waitForWorkBuddyExit(timeoutMs = 10000, binary = null) {
   return !workBuddyRunning(binary);
 }
 
-/** 退出 WorkBuddy，并确认进程已经消失；失败时拒绝继续登录切换。 */
-async function quitWorkBuddyInternal() {
+// Windows 进程探活（OpenProcess）：只回答「这个 PID 还在不在」，不冷启 PowerShell 做 CIM 全量枚举。
+// EPERM 说明进程存在但当前权限打不开（例如系统进程），仍按存活处理。
+function windowsPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return !!(error && error.code === 'EPERM');
+  }
+}
+
+async function waitForWindowsPidsExit(pids, timeoutMs = 2000) {
+  const targets = [...new Set((Array.isArray(pids) ? pids : [pids])
+    .map((value) => Number(value))
+    .filter((value) => Number.isInteger(value) && value > 0))];
+  if (!targets.length) return true;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!targets.some(windowsPidAlive)) return true;
+    await sleep(120);
+  }
+  return !targets.some(windowsPidAlive);
+}
+
+/** 退出 WorkBuddy，并确认进程已经消失；失败时拒绝继续登录切换。返回 { wasRunning }。 */
+async function quitWorkBuddyInternal(options = {}) {
+  const notifyWillQuit = () => {
+    if (typeof options.onWillQuit === 'function') options.onWillQuit();
+  };
   if (IS_WIN) {
     const binary = resolveWorkBuddyBinary();
     if (!binary) throw new Error('未找到 WorkBuddy 可执行文件，无法安全退出；登录信息未修改');
     let processes = verifiedWindowsWorkBuddyProcesses(binary);
-    if (!processes.length) return true;
+    if (!processes.length) return { wasRunning: false };
+    notifyWillQuit();
 
+    // 第一轮：普通退出（不带 /F）。每轮只用一次已验证快照，不逐 PID 重新枚举
+    //（单次 CIM 枚举含逐进程 GetOwner，实测 2–6s，十来个进程逐个复验会把冷切换拖到 30s+）。
     for (const process of processes) {
-      const current = revalidateWindowsWorkBuddyProcess(process, binary, { tolerateMissing: true });
-      if (!current) continue;
-      const result = await runCommand('taskkill', ['/PID', String(current.ProcessId)]);
+      const result = await runCommand('taskkill', ['/PID', String(process.ProcessId)]);
       if (result.error || result.code !== 0) {
         // Console-less Electron children commonly reject the graceful pass.
         // Continue so the verified survivor set can enter the force pass.
         log(`[relaunch] taskkill 普通退出未结束 PID=${process.ProcessId}，将复验后强制退出`);
       }
     }
-    if (await waitForWorkBuddyExit(1800, binary)) return true;
-
+    // PID 探活只看进程是否已退出，不再每 200ms 冷启 PowerShell；等完再完整枚举一次拿幸存者快照。
+    // 实测 Electron 优雅退出要 4–7s（主窗口关闭→子进程逐个退出），等待窗口给到 8s：
+    // 进程全部退出就跳过强制 kill 直接收尾；超时仍存活才进入强制轮。
+    await waitForWindowsPidsExit(processes.map((process) => process.ProcessId), 8000);
     processes = verifiedWindowsWorkBuddyProcesses(binary);
+    if (!processes.length) return { wasRunning: true };
+
     for (const process of processes) {
-      const current = revalidateWindowsWorkBuddyProcess(process, binary, { tolerateMissing: true });
-      if (!current) continue;
-      const result = await runCommand('taskkill', ['/F', '/PID', String(current.ProcessId)]);
+      const result = await runCommand('taskkill', ['/F', '/PID', String(process.ProcessId)]);
       if (result.error || result.code !== 0) {
+        // 已经死掉的 PID 不必再花 2s+ 做一次 CIM 枚举复验；只有确认仍存活的才复验身份。
+        if (!windowsPidAlive(process.ProcessId)) continue;
         if (!revalidateWindowsWorkBuddyProcess(process, binary, { tolerateMissing: true })) continue;
         throw result.error || new Error(`taskkill 无法强制结束已验证进程 PID=${process.ProcessId}`);
       }
     }
-    if (await waitForWorkBuddyExit(2500, binary)) return true;
+    if (await waitForWindowsPidsExit(processes.map((process) => process.ProcessId), 2500)
+        && !verifiedWindowsWorkBuddyProcesses(binary).length) {
+      return { wasRunning: true };
+    }
 
     throw new Error('无法以普通用户权限安全退出 WorkBuddy。请手动关闭该程序；若它以管理员身份运行，请先退出后再重试。登录信息未修改');
   }
 
-  if (!workBuddyRunning()) return true;
+  if (!workBuddyRunning()) return { wasRunning: false };
+  notifyWillQuit();
 
   // Linux：无 osascript，直接向精确匹配到的 PID 发信号。
   // 先 SIGTERM 让 Electron 走正常关闭流程（保存会话、落盘），超时再 SIGKILL。
@@ -5307,21 +5387,21 @@ async function quitWorkBuddyInternal() {
     for (const pid of linuxWorkBuddyPids()) {
       try { process.kill(pid, 'SIGTERM'); } catch (_) {}
     }
-    if (await waitForWorkBuddyExit(4000)) return true;
+    if (await waitForWorkBuddyExit(4000)) return { wasRunning: true };
     for (const pid of linuxWorkBuddyPids()) {
       try { process.kill(pid, 'SIGKILL'); } catch (_) {}
     }
-    if (await waitForWorkBuddyExit(3000)) return true;
+    if (await waitForWorkBuddyExit(3000)) return { wasRunning: true };
     throw new Error('无法确认 WorkBuddy 已退出');
   }
 
   // 先尝试正常退出（给 Electron 一次处理机会），再强制 kill 并验证。
   await runCommand('osascript', ['-e', `tell application "${WORKBUDDY_APP_NAME}" to quit`]);
-  if (await waitForWorkBuddyExit(2500)) return true;
+  if (await waitForWorkBuddyExit(2500)) return { wasRunning: true };
   await runCommand('pkill', ['-f', WORKBUDDY_APP]);
-  if (await waitForWorkBuddyExit(2500)) return true;
+  if (await waitForWorkBuddyExit(2500)) return { wasRunning: true };
   await runCommand('pkill', ['-9', '-f', WORKBUDDY_APP]);
-  if (await waitForWorkBuddyExit(3000)) return true;
+  if (await waitForWorkBuddyExit(3000)) return { wasRunning: true };
   throw new Error('无法确认 WorkBuddy 已退出');
 }
 
@@ -5331,11 +5411,14 @@ async function quitWorkBuddyInternal() {
  * 但失败时（找不到 exe、taskkill 拒绝、客户端没退掉）客户端可能已经关了，
  * 继续压 120 秒会让 daemon 在用户关掉客户端后还赖两分钟，因此失败即撤销豁免。
  */
-async function quitWorkBuddy() {
+async function quitWorkBuddy(options = {}) {
   const previousSuppressedUntil = clientExitSuppressedUntil;
   clientExitSuppressedUntil = Date.now() + 120000;
   try {
-    return await quitWorkBuddyInternal();
+    const result = await quitWorkBuddyInternal(options);
+    // 客户端本来就没在跑：不留下 120s 豁免，避免影响 daemon 的自动收尾。
+    if (!result || result.wasRunning !== true) clientExitSuppressedUntil = previousSuppressedUntil;
+    return result;
   } catch (error) {
     clientExitSuppressedUntil = Math.min(previousSuppressedUntil, Date.now());
     throw error;
@@ -5441,11 +5524,11 @@ function relaunchWorkBuddy() {
       });
       child.unref();
       if (!IS_WIN) return;
-      // 窗口创建可能晚于 CDP/进程就绪，重复几次恢复，仍不影响重启流程本身。
-      for (let attempt = 0; attempt < 5; attempt++) {
-        await sleep(1000);
-        await restoreWorkBuddyWindow(child.pid);
-      }
+      // 窗口创建可能晚于进程启动：转后台单次轮询等主窗口出现再恢复/置前，不阻塞切换接口返回。
+      // 旧实现在这里 5 轮 (sleep 1s + 冷启 PowerShell) 额外拖慢切号约 13s。
+      restoreWorkBuddyWindowWhenReady(child.pid).catch((error) => {
+        log('[relaunch] 恢复 WorkBuddy 窗口失败: ' + ((error && error.message) || error));
+      });
       return;
     }
     const workDaddy = findWorkDaddyApp();
