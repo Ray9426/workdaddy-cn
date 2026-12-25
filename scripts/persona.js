@@ -254,6 +254,44 @@ function configurePersona(options) {
   const result = applySharedPersona({ ...options, sourceDir, targetUid: options.currentUid }, files, next);
   return { settings: next, changed: result.changed };
 }
+// 共享个性化开启时，账号可能从 WorkDaddy 之外的路径变化：在「退出登录」后的官方登录页
+// 登录了另一个账号，或直接在 WorkBuddy 客户端里换号——这两种情况都不会经过 /api/switch，
+// persona/settings.json 里的 activeUid 仍停在旧账号。此时不能直接抛「当前账号已变化」：
+// 按「上一次生效的共享投影 → 共享规范副本 → 当前账号目录」的顺序找可用来源。
+function sharedPersonaSourceCandidates(options, settings, currentUid) {
+  const candidates = [];
+  const activeUid = String(settings.activeUid || '');
+  if (validUid(activeUid) && !scopedAccount(options.accounts, activeUid)) candidates.push(personaDir(options.dataRoot, activeUid));
+  candidates.push(sharedPersonaDir(options.backupRoot));
+  if (validUid(currentUid) && !scopedAccount(options.accounts, currentUid) && !candidates.includes(personaDir(options.dataRoot, currentUid))) {
+    candidates.push(personaDir(options.dataRoot, currentUid));
+  }
+  return candidates;
+}
+function usablePersonaSnapshot(dir) {
+  try {
+    const files = snapshot(dir);
+    return usableSource(files) ? files : null;
+  } catch (_) { return null; }
+}
+// 启动时与登录文件变化备份后调用：当前账号已被 WorkDaddy 之外的路径换掉时，
+// 把共享个性化重新投影到当前账号并更新 activeUid，避免后续每次切号都报「当前账号已变化」。
+function reconcileSharedPersonaForCurrent(options) {
+  const settings = readPersonaSettings(options.backupRoot);
+  if (settings.mode !== 'shared') return { skipped: true };
+  const currentUid = String(options.currentUid || '');
+  if (!validUid(currentUid) || scopedAccount(options.accounts, currentUid)) return { skipped: true };
+  if (settings.activeUid === currentUid) return { skipped: true };
+  if (!options.accounts.some(a => String(a.uid) === currentUid)) return { skipped: true };
+  if (!scopedLayout(options.dataRoot)) return { skipped: true };
+  for (const sourceDir of sharedPersonaSourceCandidates(options, settings, currentUid)) {
+    const files = usablePersonaSnapshot(sourceDir);
+    if (!files) continue;
+    const result = applySharedPersona({ ...options, sourceDir, targetUid: currentUid }, files, { ...settings, activeUid: currentUid });
+    return { changed: result.changed, rollback: result.rollback, adopted: true, previousUid: settings.activeUid, activeUid: currentUid };
+  }
+  throw new Error('共享个性化来源不可用，请在账号设置中重新选择共享来源');
+}
 function syncSharedPersonaForSwitch(options) {
   const settings = readPersonaSettings(options.backupRoot);
   if (settings.mode !== 'shared') return { skipped: true };
@@ -262,11 +300,20 @@ function syncSharedPersonaForSwitch(options) {
   const sourceUid = options.sourceUid || settings.activeUid;
   if (scopedAccount(options.accounts, sourceUid) || scopedAccount(options.accounts, options.targetUid)) return { skipped: true };
   if (sourceUid === options.targetUid) return { skipped: true };
-  if (settings.activeUid !== sourceUid) throw new Error('当前账号已变化，请在账号设置中重新选择共享来源');
   if (!options.accounts.some(a => String(a.uid) === options.targetUid)) throw new Error('目标账号不存在');
-  const sourceDir = personaDir(options.dataRoot, sourceUid);
-  const files = snapshot(sourceDir);
-  return applySharedPersona({ ...options, sourceDir }, files, { ...settings, activeUid: options.targetUid });
+  if (settings.activeUid === sourceUid) {
+    const sourceDir = personaDir(options.dataRoot, sourceUid);
+    const files = snapshot(sourceDir);
+    return applySharedPersona({ ...options, sourceDir }, files, { ...settings, activeUid: options.targetUid });
+  }
+  // activeUid 过期（当前账号在 WorkDaddy 之外被换过）：不再报错要求重新选择来源，
+  // 用上一份可用的共享来源继续投影到目标账号，并把 activeUid 纠正为目标账号。
+  for (const sourceDir of sharedPersonaSourceCandidates(options, settings, sourceUid)) {
+    const files = usablePersonaSnapshot(sourceDir);
+    if (!files) continue;
+    return applySharedPersona({ ...options, sourceDir }, files, { ...settings, activeUid: options.targetUid });
+  }
+  throw new Error('共享个性化来源不可用，请在账号设置中重新选择共享来源');
 }
 function copyPersona(options) {
   if (options.confirmed !== true) throw new Error('请先确认复制个性化设置');
@@ -311,4 +358,5 @@ module.exports = {
   PERSONA_FILES, PERSONA_MODES, personaDir, inspectPersona, copyPersona,
   personaSettingsFile, readPersonaSettings, writePersonaSettings,
   sharedPersonaDir, listPersonaSources, configurePersona, dismissPersonaNotice, syncSharedPersonaForSwitch,
+  reconcileSharedPersonaForCurrent,
 };

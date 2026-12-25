@@ -76,7 +76,7 @@ const {
 const { createSessionSearch } = require('./session-search.js');
 const { normalizeSearchRequest } = require('./search-request.js');
 const net = require('net');
-const { inspectPersona, copyPersona, readPersonaSettings, listPersonaSources, configurePersona, dismissPersonaNotice, syncSharedPersonaForSwitch } = require('./persona.js');
+const { inspectPersona, copyPersona, readPersonaSettings, listPersonaSources, configurePersona, dismissPersonaNotice, syncSharedPersonaForSwitch, reconcileSharedPersonaForCurrent } = require('./persona.js');
 let sessionSync = require('./session-sync.js');
 const { createSessionPinSync, readPinsInRenderer, applyPinsInRenderer } = require('./session-pin-sync');
 const {createCodeBuddyFiles} = require('./codebuddy-files.js');
@@ -3532,10 +3532,32 @@ function scheduleBackup(reason) {
       invalidateCurrentAccountCache();
       if (codeBuddyNative) await syncCodeBuddyAuth();
       backupCurrent(DATA_DIR, log);
+      reconcileSharedPersonaCurrent('backup:' + reason);
     } catch (e) {
       log(`[sync] ${reason} 触发备份失败: ${e.message}`);
     }
   }, BACKUP_DEBOUNCE);
+}
+
+// 共享个性化开启时，用户在官方登录页 / WorkBuddy 客户端内换号不会经过 /api/switch，
+// persona/settings.json 的 activeUid 会停在旧账号。这里把共享个性化重新对齐到当前账号，
+// 否则每次切号都会报「当前账号已变化，请在账号设置中重新选择共享来源」。
+function reconcileSharedPersonaCurrent(reason) {
+  if (PROFILE.kind !== 'workbuddy' || codeBuddyNative) return null;
+  try {
+    const acct = currentAccount();
+    const uid = String((acct && acct.uid) || '');
+    if (!uid) return null;
+    const result = reconcileSharedPersonaForCurrent({ dataRoot: PROFILE.dataRoot, backupRoot: DATA_DIR,
+      accounts: listAccounts(DATA_DIR), currentUid: uid });
+    if (result && result.adopted) {
+      log(`[persona] 当前账号 ${acct.nickname || uid.slice(0, 8)} 已对齐共享个性化（${reason}，原 activeUid=${String(result.previousUid || '').slice(0, 8)}）`);
+    }
+    return result;
+  } catch (error) {
+    log(`[persona] 共享个性化对齐当前账号失败（${reason}）: ${error.message}`);
+    return null;
+  }
 }
 
 // 兜底：登录文件本身变化（每次打开/刷新 WorkBuddy 都会重写该文件）
@@ -5954,6 +5976,26 @@ function isIgnorableAutomationSyncFailure(job) {
   if (!job || job.status === 'done' || !Array.isArray(job.details) || !job.details.length) return false;
   const failed = job.details.filter(item => item && item.status === 'failed');
   return failed.length > 0 && failed.every(item => ['会话消息文件没有消息，未同步', '会话消息文件为空，未同步'].includes(item.error));
+}
+// 冷切换（耗尽重续自动换号）后，自动会话复制紧跟着重启的新客户端开始；CDP 连上后
+// 注入脚本还要 1–2 秒才挂好 __wbsSessionsBusy。此前只重试 2.25 秒就把「无法确认会话
+// 状态」当终态失败，当前会话没复制过去、quota-resume 被标记 failed。复制前先等
+// 渲染器与注入探针就绪（有上限），超时后仍走原来的明确报错。
+async function waitForSessionIdleProbe(timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (cdp.connected) {
+      try {
+        const result = await cdpSend('Runtime.evaluate', {
+          expression: "typeof window.__wbsSessionsBusy === 'function' || typeof window.__wbsAnySessionBusy === 'function'",
+          returnByValue: true,
+        });
+        if (result && !result.exceptionDetails && result.result && result.result.value === true) return true;
+      } catch (_) {}
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
 }
 async function assertSessionSyncIdle(sessionIds = []) {
   if (PROFILE.kind === 'codebuddy') {
@@ -9385,6 +9427,10 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
     // full directory walk here: the old pre-scan doubled metadata I/O before
     // the per-session snapshot pass, especially on Windows with many files.
     job.totalBytes = null;
+    if (job.plan.length && PROFILE.kind === 'workbuddy') {
+      // 冷切换后客户端刚重启：等 CDP 与注入探针就绪再复制，避免把「还没加载完」误判成失败。
+      await waitForSessionIdleProbe(20000);
+    }
     // Session snapshots are independent across lineages. A small worker pool
     // prevents hundreds of "already equal" sessions from serialising all
     // directory metadata I/O, while keeping the disk pressure bounded on
@@ -19003,6 +19049,10 @@ if (PROFILE.capabilities.sharedPoolStartupAlign && sharedSessionPoolEnabled()) {
     }).catch((error) => log('[shared-pool] 启动归属对齐失败: ' + error.message));
   }, 2500).unref();
 }
+// 共享个性化约定「所有账号使用同一份个性化设置」。用户「退出登录」后在官方登录页登录了
+// 另一个账号、或直接在 WorkBuddy 里换号，都不会经过 /api/switch：启动时对齐一次，
+// 避免之后每次切号与逐账号自动化都卡在「当前账号已变化」。
+setTimeout(() => { reconcileSharedPersonaCurrent('startup'); }, 2500).unref?.();
 startClientRunningMonitor();
 watchClientExitForShutdown();
 const sessionBackupCleanup = sessionSync.pruneSyncBackups(path.join(DATA_DIR, 'session-sync-backups'));
