@@ -134,6 +134,24 @@ https://github.com/Ray9426/workdaddy-cn (WorkBuddy domestic edition only):
 - Added regression tests for window restore, switch speed, persona rollback,
   the login dialog guard and the OAuth poll logs (312 tests / 37 files total).
 
+Modifications made on 2026-12-25 by the maintainer of
+https://github.com/Ray9426/workdaddy-cn (WorkBuddy domestic edition only):
+- Fixed account switching and per-account automations failing with "current
+  account changed" after the account was changed outside WorkDaddy (for
+  example on the official login page): the shared persona activeUid stayed on
+  the old account. The daemon now reconciles the shared persona to the current
+  account on startup and after auth backups, re-projecting from the last
+  effective shared projection, the shared canonical copy, or the current
+  account directory and correcting activeUid.
+- Fixed automatic session copy failing right after a cold switch with "cannot
+  confirm session state": the freshly restarted client had not yet installed
+  the __wbsSessionsBusy probe when the old 2.25s retry window expired. The
+  auto-copy job now waits up to 20 seconds for the injected probe to become
+  ready before copying (skipped for empty plans, still reports a clear error on
+  timeout).
+- Added regression tests for shared persona resync and the renderer probe wait
+  (324 tests / 39 files total).
+
 This program is licensed under the GNU Affero General Public License v3.0 or
 later (AGPL-3.0-or-later). The original upstream license notice is preserved
 in LICENSE; the full GNU AGPL v3 text is in LICENSE.AGPL-3.0.txt.
