@@ -305,7 +305,10 @@ const {
 } = require('./automation-account-sync.js');
 
 const { assertAccountRequestUrl, createTaskState, cancellableWait, createRendererGate, probeSessionReceipt, receiptComplete } = require('./automation-runtime.js');
-const { normalizeAutomationModelId, selectAutomationModel, verifyAutomationModel, restoreNewTaskModelPreference } = require('./automation-model.js');
+const { normalizeAutomationModelId, selectAutomationModel, verifyAutomationModel, restoreNewTaskModelPreference, resolveAutomationModelRole, describeModelRoles, listAutomationModelsInPage } = require('./automation-model.js');
+const { evaluateAutomationOutcome, summarizeAutomationLedger, summarizeRunResult } = require('./automation-ledger.js');
+const { createRunHistoryStore } = require('./automation-run-store.js');
+const { buildCompatReport, summarizeCompatReport, collectTaskModelRoles } = require('./automation-compat.js');
 const acquireAutomationRenderer = createRendererGate();
 const acquireAutomationInput = createRendererGate();
 let automationInputActive = false;
@@ -5741,6 +5744,13 @@ const dailyProgressCache = createDailyProgressCache(async (uid) => {
 });
 const automationRuns = new Map();
 let completionReportRunning = false;
+let automationCompatState = null;
+let automationCompatPromise = null;
+let automationCompatCheckedAt = 0;
+const automationRunHistoryStore = createRunHistoryStore({ filePath: path.join(DATA_DIR, 'automation-run-history.json'), log });
+for (const historicalRun of automationRunHistoryStore.list()) {
+  if (historicalRun && historicalRun.id) automationRuns.set(historicalRun.id, { ...historicalRun, historical: true });
+}
 const automationStateFile = () => path.join(DATA_DIR, 'automation-state.json');
 function readAutomationState() {
   try { const value = JSON.parse(fs.readFileSync(automationStateFile(), 'utf8')); return value && typeof value === 'object' ? value : {}; } catch (_) { return {}; }
@@ -5904,7 +5914,10 @@ async function automationHttpRequest(request, account) {
     return { ok: response.ok, status: response.status, headers: { 'content-type': response.headers.get('content-type') || '' }, text, json: jsonBody };
   } catch (e) { if (request.isCancelled && request.isCancelled()) throw new Error('任务已停止'); if (e && e.name === 'AbortError') throw new Error('HTTP 请求超时'); throw new Error(e && e.message === 'HTTP 响应超过 1 MiB' ? e.message : 'HTTP 请求失败'); } finally { clearTimeout(timer); clearInterval(cancelTimer); }
 }
-function automationPublicRun(run) { return { id: run.id, taskId: run.taskId, status: run.status, phase: run.phase || 'executing', sync: run.sync || null, stopRequested: !!run.stopRequested, startedAt: run.startedAt, finishedAt: run.finishedAt || 0, error: run.error || '', logs: run.logs, result: run.result || null }; }
+function automationPublicRun(run) {
+  const summary = run.summary || summarizeRunResult(run.result) || null;
+  return { id: run.id, taskId: run.taskId, taskName: run.taskName || '', status: run.status, phase: run.phase || 'executing', sync: run.sync || null, stopRequested: !!run.stopRequested, startedAt: run.startedAt, finishedAt: run.finishedAt || 0, error: run.error || '', summary, logs: run.logs, result: run.result || null };
+}
 
 // 自动化运行前收拢 WorkDaddy 面板「窗口」，避免其 contenteditable/悬浮层与 WorkBuddy 原生
 // composer 抢焦点或遮挡，导致任务把提示词键入到 WorkDaddy 面板输入框 / 点不到官方发送按钮
@@ -6181,7 +6194,7 @@ function startAutomationRun(task, event = null) {
     }
   }
   const id = 'run_' + Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex');
-  const run = { id, taskId: task.id, status: 'running', startedAt: Date.now(), finishedAt: 0, error: '', logs: [], result: null, navigationSerial: event && event.navigationSerial, pageSessionId: event && event.pageSessionId };
+  const run = { id, taskId: task.id, taskName: task.name || '', status: 'running', startedAt: Date.now(), finishedAt: 0, error: '', logs: [], result: null, summary: null, event: event ? { type: event.type || event.source || '', source: event.source || '', account: event.account || null } : null, navigationSerial: event && event.navigationSerial, pageSessionId: event && event.pageSessionId };
   const isCancelled = () => run.stopRequested === true || run.status === 'cancelled' || run.superseded === true ||
     (task.trigger.restartOnNavigation && event && (event.navigationSerial !== mainFrameNavigationSerial || event.pageSessionId !== cdpPageSessionId));
   log('[automation-focus-diagnostics] automation:start ' + JSON.stringify({ runId: id, taskId: task.id, source: event && event.source || '', account: event && event.account || null, cdpTargetUrl: cdp.targetUrl, cdpTargetTitle: cdp.targetTitle }));
@@ -6237,6 +6250,17 @@ function startAutomationRun(task, event = null) {
     if (op === 'session.wait') {
       const receipt = detail.receipt || lastReceipt;
       if (!receipt || !receipt.userMessageId || !receipt.conversationId || !receipt.accountUid) throw new Error('需要本轮发送返回的会话回执');
+      const mode = detail.mode === undefined ? 'complete' : String(detail.mode);
+      if (!['accepted', 'complete'].includes(mode)) throw new Error('session.wait 的 mode 仅支持 complete 或 accepted');
+      if (mode === 'accepted') {
+        if ((currentAccount() || {}).uid !== receipt.accountUid) throw new Error('账号已变化，已停止等待');
+        const snapshot = await readSession(receipt);
+        if (!snapshot || snapshot.conversationId !== receipt.conversationId || snapshot.userMessageId !== receipt.userMessageId) {
+          throw new Error('会话回执已失效，未确认发送成功');
+        }
+        if (snapshot.error || snapshot.cancelled) throw new Error('会话发送失败或已取消');
+        return { ok: true, accepted: true, conversationId: receipt.conversationId, requestId: receipt.requestId, userMessageId: receipt.userMessageId };
+      }
       const end = Date.now() + Math.min(300000,Math.max(1000,Number(detail.timeoutMs)||120000));
       while (Date.now() < end) {
         if ((currentAccount() || {}).uid !== receipt.accountUid) throw new Error('账号已变化，已停止等待');
@@ -6258,6 +6282,15 @@ function startAutomationRun(task, event = null) {
     if (op === 'session.create') await withInput(() => ensureAutomationNewTask({ guard: () => {
       if (isCancelled() || (currentAccount() || {}).uid !== accountUid) throw new Error('发送前账号或运行状态已变化');
     }, cwd: detail.cwd, workspace: detail.workspace }));
+    if (modelId && modelId.startsWith('role:')) {
+      const roleModel = modelId;
+      const resolved = await withInput(async () => {
+        const catalog = await readAutomationModelCatalog();
+        return resolveAutomationModelRole(roleModel, catalog);
+      });
+      modelId = normalizeAutomationModelId(resolved.model);
+      appendRunLog('session:model:role:' + resolved.role + ':' + resolved.model + ':' + resolved.matchedBy);
+    }
     // 指定工作目录时，落点已由 ensureAutomationNewTask 校验（不一致会在发送前抛错）；
     // 这里把页面真实显示的绑定名写进运行日志，便于事后追溯「这个会话到底落哪了」。
     if (op === 'session.create' && (detail.cwd || detail.workspace)) {
@@ -6407,6 +6440,56 @@ function startAutomationRun(task, event = null) {
   run.cleanupNotifications = runNotifier.cleanup;
   const publicAccounts = () => listAccounts(DATA_DIR).map(a => ({uid:a.uid,nickname:a.nickname,isPrimary:primaryAccountStore.get()===a.uid}));
   const publicCurrent = () => { const a = currentAccount(); return a ? {uid:a.uid,nickname:a.nickname,isPrimary:primaryAccountStore.get()===a.uid} : null; };
+  // 只读账号状态预取：首轮筛选 11 个账号的 activity.today 时，预取以最多 4 并发执行并带
+  // 429 退避；后续 account.status 命中缓存，不改变任务返回结构。只预取 activity.today，
+  // 其他字段仍按需直查。
+  let accountStatusPrefetchPromise = null;
+  const callWithRateLimitRetry = async (fn) => {
+    for (let attempt = 0; ; attempt++) {
+      try { return await fn(); }
+      catch (error) {
+        const message = String(error && error.message || error);
+        if (attempt >= 2 || !/429|too many|rate.?limit|频繁/i.test(message)) throw error;
+        await cancellableWait(800 * (attempt + 1) + Math.floor(Math.random() * 400), isCancelled);
+      }
+    }
+  };
+  const prefetchAccountStatuses = () => {
+    if (accountStatusPrefetchPromise) return accountStatusPrefetchPromise;
+    const accounts = publicAccounts();
+    accountStatusPrefetchPromise = (async () => {
+      const results = new Map();
+      let cursor = 0;
+      const startedAt = Date.now();
+      const worker = async () => {
+        while (!isCancelled()) {
+          const index = cursor++;
+          if (index >= accounts.length) return;
+          const account = accounts[index];
+          try {
+            const value = await callWithRateLimitRetry(() => automationAccountStatus(account, ['activity.today']));
+            results.set(account.uid, { value });
+          } catch (error) {
+            results.set(account.uid, { error });
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, accounts.length) }, () => worker()));
+      appendRunLog('account:status:prefetch:' + results.size + ':' + (Date.now() - startedAt) + 'ms');
+      return results;
+    })();
+    return accountStatusPrefetchPromise;
+  };
+  const runAccountStatus = async (account, fields) => {
+    const list = Array.isArray(fields) ? fields : [];
+    const onlyActivityToday = list.length > 0 && list.every((field) => field === 'activity.today');
+    if (!account || !account.uid || !onlyActivityToday) return automationAccountStatus(account, fields);
+    const results = await prefetchAccountStatuses();
+    const hit = results.get(account.uid);
+    if (!hit) return automationAccountStatus(account, fields);
+    if (hit.error) throw hit.error;
+    return hit.value;
+  };
   const runDeps = { runId: id, sessionAction, primaryAccount: async () => publicAccounts().find(a=>a.isPrimary) || null, dismissToast: runNotifier.dismiss, completionReport, event, orderCheckinAccounts: (accounts) => accountCreditCache.order(accounts), listAccounts: async () => publicAccounts(), currentAccount: publicCurrent, accountSwitch: (account, detail) => withInput(() => automationSwitchAccount(account, {
     restore: !!(detail && detail.restore),
     isCancelled: detail && detail.restore ? () => false : isCancelled,
@@ -6415,7 +6498,7 @@ function startAutomationRun(task, event = null) {
       run.phase = progress.phase;
       run.sync = progress.sync;
     },
-  }), !!(detail && detail.restore)), accountStatus: automationAccountStatus, accountCheckin: async (account) => {
+  }), !!(detail && detail.restore)), accountStatus: runAccountStatus, accountCheckin: async (account) => {
     if (!account || !account.uid) throw new Error('没有可用账号');
     const result = await claimDailyForUid(account.uid);
     appendRunLog('account:checkin:' + (result.skipped ? 'skipped' : result.ok ? 'success' : 'failed'));
@@ -6426,12 +6509,44 @@ function startAutomationRun(task, event = null) {
   // 若面板还没收会抢焦点）。结束按 run.wasPanelOpen 恢复展开，若运行前本就收起则保持收起。
   run.completion = panelPrepare
     .then(() => executeTask(task, runDeps))
-    .then(async (result) => { if (isCancelled()) throw new Error('任务已停止'); if (run.wasPanelOpen) await automationPanelSetOpen(true); if (run.status === 'running') { run.status = 'success'; run.result = result; run.finishedAt = Date.now(); } log('[automation-focus-diagnostics] automation:finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error })); })
-    .catch(async (error) => { if (run.wasPanelOpen && !run.superseded && (!task.trigger.restartOnNavigation || !event || event.navigationSerial === mainFrameNavigationSerial && event.pageSessionId === cdpPageSessionId)) await automationPanelSetOpen(true); run.status = isCancelled() ? 'cancelled' : 'failed'; run.error = run.superseded ? '页面已切换，重新检测新页面' : String(error && error.message || error); run.finishedAt = Date.now(); appendRunLog(run.error); log('[automation-focus-diagnostics] automation:finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error })); })
+    .then(async (result) => {
+      if (isCancelled()) throw new Error('任务已停止');
+      if (run.wasPanelOpen) await automationPanelSetOpen(true);
+      if (run.status === 'running') {
+        const outcome = evaluateAutomationOutcome(result, null);
+        const summary = summarizeRunResult(result) || (result && result.ledger && result.ledger.summary) || null;
+        run.status = outcome;
+        run.result = result;
+        run.summary = summary;
+        run.finishedAt = Date.now();
+        if (outcome !== 'success') {
+          const failure = summary && Array.isArray(summary.failedAccounts) && summary.failedAccounts[0];
+          const counts = summary ? '成功 ' + Number(summary.success || 0) + ' / 跳过 ' + Number(summary.skipped || 0) + ' / 失败 ' + Number(summary.failed || 0) : '';
+          run.error = (outcome === 'failed' ? String(failure && failure.error || '任务执行失败') : '部分账号失败') + (counts ? '（' + counts + '）' : '');
+        }
+        appendRunLog('task:outcome:' + outcome + (summary ? ':' + Number(summary.success || 0) + '/' + Number(summary.skipped || 0) + '/' + Number(summary.failed || 0) : ''));
+      }
+      log('[automation-focus-diagnostics] automation:finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error }));
+    })
+    .catch(async (error) => {
+      if (run.wasPanelOpen && !run.superseded && (!task.trigger.restartOnNavigation || !event || event.navigationSerial === mainFrameNavigationSerial && event.pageSessionId === cdpPageSessionId)) await automationPanelSetOpen(true);
+      run.status = isCancelled() ? 'cancelled' : 'failed';
+      const message = run.superseded ? '页面已切换，重新检测新页面' : String(error && error.message || error);
+      if (error && error.automationLedger && Array.isArray(error.automationLedger.loops)) {
+        run.summary = summarizeAutomationLedger(error.automationLedger.loops);
+        run.result = { ok: false, ledger: error.automationLedger };
+      }
+      run.error = message;
+      run.finishedAt = Date.now();
+      appendRunLog(message);
+      appendRunLog('task:outcome:' + run.status + (run.summary ? ':' + Number(run.summary.success || 0) + '/' + Number(run.summary.skipped || 0) + '/' + Number(run.summary.failed || 0) : ''));
+      log('[automation-focus-diagnostics] automation:finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error }));
+    })
     .finally(async () => {
       // Include cached/skipped results and refresh once after the whole run so an
       // earlier account snapshot cannot leave the open panel with stale badges.
       if (task.id === 'daily-account-checkin') notifyAccountsUpdated();
+      try { if (run.status !== 'running') automationRunHistoryStore.append(run); } catch (_) {}
       try { await runNotifier.cleanup(); } finally { releaseRenderer(); resumeAutomationAfterNavigation(run); }
     });
   return run;
@@ -7016,6 +7131,12 @@ async function injectWidget(reason, executionContextId) {
       } else {
         log(`[cdp] 注入结果确认(${reason}): root=true widget=true url=${state.url}`);
         if (wallpaperRotation.status().mode === 'random') wallpaperRotation.restore().catch(() => {});
+        const compatTimer = setTimeout(() => {
+          if (!cdp.connected) return;
+          if (Array.from(automationRuns.values()).some((run) => run.status === 'running')) return;
+          collectAutomationCompatState().catch(() => {});
+        }, 2000);
+        if (compatTimer.unref) compatTimer.unref();
       }
       return { result: r, mounted: Boolean(state && state.root && state.widget), state };
     })
@@ -7123,8 +7244,13 @@ function buildInjectScript() {
     .replace(/__WBS_LOGO__/g, 'data:image/svg+xml;base64,' + fs.readFileSync(path.join(__dirname, 'assets', 'workdaddy-logo.svg')).toString('base64'))
     .replace(/__WBS_BUDDY_MARK__/g, 'data:image/svg+xml;base64,' + fs.readFileSync(path.join(__dirname, 'assets', 'workbuddy-buddy-mark.svg')).toString('base64'))
     .replace(/__WBS_PLATFORM__/g, JSON.stringify(process.platform));
-  injectScriptCache = { key: cacheKey, source: built };
-  return built;
+  // 注入脚本减负：去掉代码行的纯缩进与整行注释（模板字符串等原样保留），
+  // VM 测试环境没有 require 时退回原文，保证既有注入测试可独立运行。
+  const compacted = typeof require === 'function'
+    ? require('./inject-optimizer.js').compactInjectSource(built)
+    : { source: built, removedLines: 0, removedIndentChars: 0 };
+  injectScriptCache = { key: cacheKey, source: compacted.source, rawBytes: built.length, removedLines: compacted.removedLines, removedIndentChars: compacted.removedIndentChars };
+  return compacted.source;
 }
 
 function injectWidgetManual() {
@@ -11304,6 +11430,85 @@ async function acSendPhrase(text, options = {}) {
   return sendStashToComposer({ content: { text: message, items: [] }, ...options });
 }
 
+async function readAutomationModelCatalog() {
+  if (!cdp.connected) throw new Error('CDP 未连接');
+  let response = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      response = await cdpSend('Runtime.evaluate', {
+        expression: '(' + listAutomationModelsInPage.toString() + ')()',
+        awaitPromise: true, returnByValue: true,
+      });
+      break;
+    } catch (error) {
+      const message = String(error && error.message || error || '');
+      if (!/Promise was collected|Execution context was destroyed|Inspected target navigated or closed/i.test(message) || attempt === 2) throw error;
+      await sleep(250);
+    }
+  }
+  if (response && response.exceptionDetails) {
+    const description = response.exceptionDetails.exception && response.exceptionDetails.exception.description || response.exceptionDetails.text || '未知错误';
+    throw new Error('读取模型列表失败：' + String(description).split('\n')[0].slice(0, 240));
+  }
+  const value = response && response.result && response.result.value;
+  if (!Array.isArray(value)) throw new Error('读取模型列表未返回数据');
+  return value;
+}
+
+// 兼容性自检：汇总 CDP、注入组件、模型角色、账号凭据与注入脚本体积。
+// 模型目录需要短暂打开一次模型菜单，因此只在非任务运行期间自动检查，或由用户显式刷新。
+async function collectAutomationCompatState(options = {}) {
+  const force = options.force === true;
+  const now = Date.now();
+  if (automationCompatPromise) return automationCompatPromise;
+  if (!force && automationCompatState && now - automationCompatCheckedAt < 15000) return automationCompatState;
+  automationCompatPromise = (async () => {
+    let widget = { present: false };
+    let models = { options: null, roles: [], error: '' };
+    if (cdp.connected) {
+      try {
+        const response = await cdpSend('Runtime.evaluate', {
+          expression: '({present:!!(window.__wbsWidget&&document.querySelector(".wbs-root")),url:location.href})',
+          returnByValue: true,
+        });
+        widget = response && response.result && response.result.value || { present: false };
+      } catch (error) {
+        widget = { present: false, error: redactDiagnosticText(error && error.message || error, 200) };
+      }
+      try {
+        const available = await readAutomationModelCatalog();
+        models = { options: available, roles: describeModelRoles(available), error: '' };
+      } catch (error) {
+        models = { options: null, roles: [], error: redactDiagnosticText(error && error.message || error, 240) };
+      }
+    } else {
+      widget = { present: false, error: 'CDP 未连接' };
+      models = { options: null, roles: [], error: 'CDP 未连接' };
+    }
+    let accounts = { total: 0, invalid: 0 };
+    try {
+      const list = listAccounts(DATA_DIR) || [];
+      accounts = { total: list.length, invalid: list.filter((account) => account && (account.authValid === false || account.tokenRevoked === true)).length };
+    } catch (_) {}
+    let inject = { bytes: 0, files: INJECT_SOURCE_FILES.length };
+    try { inject = { bytes: buildInjectScript().length, files: INJECT_SOURCE_FILES.length }; }
+    catch (error) { inject = { bytes: 0, files: INJECT_SOURCE_FILES.length, error: String(error && error.message || error) }; }
+    let taskModelRoles = [];
+    try {
+      const tasks = typeof readCurrentAutomations === 'function' ? readCurrentAutomations() : readAutomations(DATA_DIR);
+      taskModelRoles = collectTaskModelRoles(tasks);
+    } catch (_) {}
+    automationCompatState = buildCompatReport({
+      checkedAt: Date.now(), version: DAEMON_VERSION, cdpConnected: cdp.connected,
+      widget, models, accounts, inject, taskModelRoles,
+    });
+    automationCompatCheckedAt = Date.now();
+    log('[automation-compat] ' + automationCompatState.level + ' ' + summarizeCompatReport(automationCompatState).slice(0, 400));
+    return automationCompatState;
+  })().finally(() => { automationCompatPromise = null; });
+  return automationCompatPromise;
+}
+
 async function selectAutomationModelById(model, options) {
   let response = null;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -14619,11 +14824,13 @@ function readBuiltinAutomationMarkers() {
 }
 // 长轮询只比较影响列表展示的字段；runs.logs 等高频内容不参与签名。
 // 返回固定长度 SHA-256，避免任务较多时把完整 JSON 塞进 URL 造成超长请求。
-function automationStateSignature(tasks, runs, markers) {
+function automationStateSignature(tasks, runs, markers, compat) {
   const payload = JSON.stringify([
     tasks.map((task) => [task.id, task.enabled, task.updatedAt, task.revision, task.name, task.description, task.schedule, task.trigger]),
-    runs.map((run) => [run.id, run.taskId, run.status, run.phase, run.startedAt, run.finishedAt, run.error, run.stopRequested, run.logs ? run.logs.length : 0]),
+    runs.map((run) => [run.id, run.taskId, run.status, run.phase, run.startedAt, run.finishedAt, run.error, run.stopRequested, run.logs ? run.logs.length : 0,
+      run.summary ? [run.summary.total, run.summary.success, run.summary.skipped, run.summary.failed, run.summary.status] : null]),
     markers || {},
+    compat ? [compat.level, compat.checkedAt] : null,
   ]);
   return crypto.createHash('sha256').update(payload).digest('hex');
 }
@@ -14631,7 +14838,8 @@ function readAutomationRawSnapshot() {
   const tasks = typeof readCurrentAutomations === 'function' ? readCurrentAutomations() : readAutomations(DATA_DIR);
   const markers = readBuiltinAutomationMarkers();
   const runs = Array.from(automationRuns.values()).slice(-50).map(automationPublicRun);
-  return { tasks, markers, runs, signature: automationStateSignature(tasks, runs, markers) };
+  const compat = automationCompatState;
+  return { tasks, markers, runs, compat, signature: automationStateSignature(tasks, runs, markers, compat) };
 }
 function buildAutomationSnapshot(raw = readAutomationRawSnapshot()) {
   return {
@@ -14643,6 +14851,7 @@ function buildAutomationSnapshot(raw = readAutomationRawSnapshot()) {
       builtinManaged: raw.markers[task.id] === true || raw.markers[task.id] && raw.markers[task.id].managed === true,
     })),
     runs: raw.runs,
+    compat: raw.compat || null,
   };
 }
 
@@ -14895,6 +15104,7 @@ function handleApi(req, res) {
           cleared += 1;
         }
       }
+      cleared += automationRunHistoryStore.clearTask(taskId);
       return json(res, 200, { ok: true, taskId, cleared });
     });
   }
@@ -14954,8 +15164,22 @@ function handleApi(req, res) {
     });
   }
 
+  if (req.method === 'GET' && p === '/api/automations/history') {
+    const taskId = String(url.searchParams.get('taskId') || '').trim();
+    const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit')) || 20));
+    const list = automationRunHistoryStore.list().filter((run) => !taskId || run.taskId === taskId).slice(-limit).reverse();
+    return json(res, 200, { ok: true, runs: list.map(automationPublicRun) });
+  }
+
+  if (req.method === 'GET' && p === '/api/automations/compat') {
+    return collectAutomationCompatState({ force: url.searchParams.get('refresh') === '1' })
+      .then((compat) => json(res, 200, { ok: true, compat, text: summarizeCompatReport(compat) }))
+      .catch((error) => json(res, 500, { ok: false, error: error.message }));
+  }
+
   if (req.method === 'GET' && p === '/api/automations/run-status') {
-    const run = automationRuns.get(String(url.searchParams.get('id') || ''));
+    const runId = String(url.searchParams.get('id') || '');
+    const run = automationRuns.get(runId) || automationRunHistoryStore.get(runId);
     return run ? json(res, 200, { ok: true, run: automationPublicRun(run) }) : json(res, 404, { ok: false, error: '运行记录不存在' });
   }
 

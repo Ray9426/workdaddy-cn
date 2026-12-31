@@ -448,6 +448,13 @@ function removeBuiltinTasks(dataDir, ids) {
   if (remaining.length !== tasks.length) writeAutomations(dataDir, remaining);
 }
 
+const {
+  ACCOUNT_STATUSES,
+  createLoopRecord,
+  pushLoopAccount,
+  summarizeAutomationLedger,
+} = require('./automation-ledger.js');
+
 function validateLocator(locator) {
   if (!locator || typeof locator !== 'object') throw new Error('缺少 locator');
   const kind = String(locator.kind || '').trim();
@@ -501,6 +508,12 @@ function validateSteps(steps, depth = 0, schemaVersion = 1) {
     if ((op === 'session.create' || op === 'session.send') && Object.hasOwn(step, 'model')) {
       if (schemaVersion < 2) throw new Error('指定会话模型需要自动化协议 V2');
       normalizeAutomationModelId(step.model);
+    }
+    if (op === 'session.wait' && step.mode !== undefined && !['complete', 'accepted'].includes(step.mode)) {
+      throw new Error('session.wait 的 mode 仅支持 complete 或 accepted');
+    }
+    if (op === 'logic.catch' && step.markFailed !== undefined && typeof step.markFailed !== 'boolean') {
+      throw new Error('logic.catch 的 markFailed 必须是布尔值');
     }
     if (op === 'session.create' && (Object.hasOwn(step, 'cwd') || Object.hasOwn(step, 'workspace'))) {
       if (schemaVersion < 2) throw new Error('指定新会话工作目录需要自动化协议 V2');
@@ -892,6 +905,9 @@ async function executeTask(taskInput, options = {}) {
     trigger: { type: String(options.event && options.event.type || 'manual') },
   };
   const ctx = { task, runtime, account: options.event && options.event.account ? clone(options.event.account) : null, event: clone(options.event) || null, vars: clone(task.variables) || {}, response: null, step: {}, state: {}, now: runtime.time.iso };
+  ctx.accountLoops = [];
+  ctx.failureCount = 0;
+  ctx.lastFailure = null;
   if (!ctx.account && options.currentAccount) ctx.account = await options.currentAccount();
   if (ctx.event) ctx.vars.event = clone(ctx.event);
   if (ctx.account) ctx.vars.account = clone(ctx.account);
@@ -1007,8 +1023,13 @@ async function executeTask(taskInput, options = {}) {
         return { ok: true, result: await runSteps(step.steps || []) };
       } catch (error) {
         if (error === BREAK) throw error; assertActive();
-        ctx.vars.error = { message: String(error && error.message || error) };
-        return { ok: false, error: ctx.vars.error.message, result: await runSteps(step.onError || []) };
+        const message = String(error && error.message || error);
+        ctx.vars.error = { message };
+        ctx.lastFailure = { message };
+        // 默认保持旧语义（吞掉错误继续任务）；只有显式 markFailed 的 catch 才把本次失败
+        // 计入账号台账，避免改变已有任务的成败判定。
+        if (step.markFailed === true) ctx.failureCount = (ctx.failureCount || 0) + 1;
+        return { ok: false, error: message, result: await runSteps(step.onError || []) };
       }
     }
     if (op === 'account.list') return options.listAccounts ? options.listAccounts() : [];
@@ -1020,6 +1041,10 @@ async function executeTask(taskInput, options = {}) {
       if (stepsContainCheckin(step.steps) && typeof options.orderCheckinAccounts === 'function') wanted = await options.orderCheckinAccounts(wanted);
       const results = [];
       const physicallySwitch = step.switch === true || step.switchAccounts === true;
+      let skippedCount = 0;
+      const loop = createLoopRecord(Array.isArray(ctx.accountLoops) ? ctx.accountLoops.length : 0, physicallySwitch, clock());
+      if (!Array.isArray(ctx.accountLoops)) ctx.accountLoops = [];
+      ctx.accountLoops.push(loop);
       const original = physicallySwitch && typeof options.currentAccount === 'function' ? await options.currentAccount() : null;
       if (physicallySwitch && (!original || !original.uid || typeof options.accountSwitch !== 'function')) throw new Error('账号切换循环不可用：无法确定当前账号或切换能力未启用');
       let failure = null;
@@ -1030,18 +1055,32 @@ async function executeTask(taskInput, options = {}) {
           assertActive();
           ctx.account = account;
           ctx.vars.account = account;
-          if (step.prepare) await runSteps(step.prepare);
-          if (step.condition && !compare(resolveValue(step.condition.left, ctx), step.condition.operator || 'truthy', resolveValue(step.condition.right, ctx))) {
-            log('account:skip:' + account.uid);
-            continue;
+          const entryStarted = Date.now();
+          try {
+            if (step.prepare) await runSteps(step.prepare);
+            if (step.condition && !compare(resolveValue(step.condition.left, ctx), step.condition.operator || 'truthy', resolveValue(step.condition.right, ctx))) {
+              log('account:skip:' + account.uid);
+              skippedCount += 1;
+              pushLoopAccount(loop, account, ACCOUNT_STATUSES.SKIPPED, null, Date.now() - entryStarted);
+              continue;
+            }
+            if (physicallySwitch) await options.accountSwitch(account);
+            const failBefore = ctx.failureCount || 0;
+            const stepResult = await runSteps(step.steps || []);
+            const markedFailed = (ctx.failureCount || 0) > failBefore;
+            pushLoopAccount(loop, account, markedFailed ? ACCOUNT_STATUSES.FAILED : ACCOUNT_STATUSES.SUCCESS,
+              markedFailed ? (ctx.lastFailure && ctx.lastFailure.message || '步骤标记失败') : null, Date.now() - entryStarted);
+            results.push(stepResult);
+          } catch (error) {
+            if (error !== BREAK) pushLoopAccount(loop, account, ACCOUNT_STATUSES.FAILED, error, Date.now() - entryStarted);
+            throw error;
           }
-          if (physicallySwitch) await options.accountSwitch(account);
-          results.push(await runSteps(step.steps || []));
         }
       } catch (error) {
         failure = error;
         if (error !== BREAK) throw error;
       } finally {
+        loop.finishedAt = Date.now();
         loopDepth--; ctx.account = previousAccount; ctx.vars.account = previousVar;
         if (physicallySwitch && original && original.uid) {
           try {
@@ -1053,7 +1092,8 @@ async function executeTask(taskInput, options = {}) {
           }
         }
       }
-      return { ok: true, count: results.length, results };
+      return { ok: true, count: results.length, skipped: skippedCount, results,
+        ledger: { accounts: loop.accounts, summary: summarizeAutomationLedger([loop]) } };
     }
     if (op === 'account.checkin') {
       if (typeof options.accountCheckin !== 'function') throw new Error('账号签到能力不可用');
@@ -1129,11 +1169,15 @@ async function executeTask(taskInput, options = {}) {
     const result = await runSteps(task.steps);
     if (task.onSuccess.length) await runSteps(task.onSuccess);
     log('task:complete:' + task.id);
-    return { ok: true, result, context: { account: ctx.account ? { uid: ctx.account.uid, nickname: ctx.account.nickname } : null, vars: ctx.vars } };
+    return { ok: true, result, context: { account: ctx.account ? { uid: ctx.account.uid, nickname: ctx.account.nickname } : null, vars: ctx.vars },
+      ledger: { loops: ctx.accountLoops, summary: summarizeAutomationLedger(ctx.accountLoops) } };
   } catch (error) {
     ctx.vars.error = { message: String(error && error.message || error) };
     if (task.onFailure.length) {
       try { await runSteps(task.onFailure); } catch (handlerError) { log('task:onFailure:' + String(handlerError && handlerError.message || handlerError)); }
+    }
+    if (error && typeof error === 'object') {
+      try { error.automationLedger = { loops: ctx.accountLoops, summary: summarizeAutomationLedger(ctx.accountLoops) }; } catch (_) {}
     }
     throw error;
   }
