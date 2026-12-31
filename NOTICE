@@ -177,6 +177,25 @@ https://github.com/Ray9426/workdaddy-cn (WorkBuddy domestic edition only):
   auth-file migration, development auth paths and versioned-install process
   coexistence (330 tests / 40 files total).
 
+Modifications made on 2026-12-31 for version 5.2.12:
+- Automation runs now keep per-account ledgers (success / skipped / failed)
+  and support opt-in logic.catch markFailed; recent run history (40 runs /
+  200 log lines per run) is persisted and exposed via
+  /api/automations/history. Partially completed runs are reported as partial
+  with summary counts in the API and automation panel.
+- Automation task models accept role:<name> (daily-flash, daily-fast,
+  balanced, deep), resolved against the live WorkBuddy model catalog by
+  preferred model IDs or display names; model selection confirmation now
+  prefers the rendered trigger label.
+- Added a compatibility self-check (/api/automations/compat and a panel
+  badge) covering CDP, widget injection, model catalog, account credentials
+  and injected script size.
+- Per-account speedups: 4-way concurrent activity.today status prefetch with
+  rate-limit retry, opt-in session.wait mode=accepted, and whitespace/comment
+  compaction of the injected script (inject.js about 15% smaller).
+- Added regression tests for automation optimizations (10 tests; 341 tests /
+  41 files total).
+
 This program is licensed under the GNU Affero General Public License v3.0 or
 later (AGPL-3.0-or-later). The original upstream license notice is preserved
 in LICENSE; the full GNU AGPL v3 text is in LICENSE.AGPL-3.0.txt.

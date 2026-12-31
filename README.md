@@ -17,7 +17,7 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 
 **来源（不是原创）**：WorkDaddy 原项目仓库已不可用，源码由社区从本机安装版 **1.2.23** 完整重建；本仓在其社区重建版本上接手，独立维护、发现即修、按 bug 出修复版。版权与许可沿用 AGPL-3.0-or-later，原始版权声明见 `LICENSE`，每一版改了什么记在 `NOTICE`。
 
-- 当前版本：`5.2.11`（`DAEMON_BUILD_ID = release-5.2.11-workbuddy-5142-compat`）
+- 当前版本：`5.2.12`（`DAEMON_BUILD_ID = release-5.2.12-deep-optimizations`）
 - 技术栈：纯 Node.js + 浏览器 JavaScript，无构建期打包，运行时只依赖 `ws`
 - 平台：Windows 10/11 x64（当前维护重点；macOS / Linux 脚本保留）
 
@@ -64,6 +64,14 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 ---
 
 ## 本分支已修的问题（上游没有的）
+
+### 自动化与运行时（5.2.12）
+
+- **自动化结果不再「假成功」** —— 新增账号级台账（成功 / 跳过 / 失败）、`logic.catch markFailed` 显式开关与运行历史持久化（最近 40 次 / 每次 200 条日志）；部分账号失败记为「部分完成」，面板显示成功 / 跳过 / 失败计数，新增 `/api/automations/history`
+- **模型角色抽象** —— 任务模型支持 `role:daily-flash` 等角色，按实时模型目录优先 ID、回退显示名自动解析，兼容模型下架或改名；模型切换确认以页面实际渲染为准
+- **兼容性自检** —— 面板新增「兼容性正常 / 提醒 / 异常」徽标与刷新按钮，检查 CDP、注入、模型目录、账号凭据与注入体积；新增 `/api/automations/compat`
+- **逐账号提速** —— 启动时 4 并发预取全部账号 `activity.today`（限流自动退避）；`session.wait` 支持 `mode: accepted` 按回执立即返回；注入源码去除缩进与整行注释，`inject.js` 体积约 −15%
+- **回归测试** —— 新增 `automation-optimizations.test.js` 10 项，全量测试 341 项（340 通过 / 1 跳过 / 0 失败，41 个测试文件）
 
 ### WorkBuddy 5.14.2 适配
 
@@ -128,7 +136,7 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 
 ### Windows 便携版
 
-从 [Releases 页](https://github.com/Ray9426/workdaddy-cn/releases) 下载最新版本（当前 **v5.2.11**）的 `WorkDaddy-Portable-5.2.11.zip`，解压到任意目录：
+从 [Releases 页](https://github.com/Ray9426/workdaddy-cn/releases) 下载最新版本（当前 **v5.2.12**）的 `WorkDaddy-Portable-5.2.12.zip`，解压到任意目录：
 
 1. 先退出 WorkBuddy 客户端与旧版 WorkDaddy（运行目录里的 `Stop-WorkDaddy.cmd`）
 2. 解压覆盖到程序目录（首次安装则解压到新目录即可）
@@ -194,14 +202,14 @@ node scripts/check-release-config.js
 node --test --test-timeout=120000 scripts/test/*.test.js
 
 # 四个产品全量构建（需要 Git Bash、Inno Setup 6、Python、Go）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.11
+powershell -File scripts/build-win-release.ps1 -Version 5.2.12
 
 # 只打一个产品的便携包（不清理 release/，避免删掉其它产品的产物）
 WORKDADDY_BUILD_PROFILE=codedaddycn bash scripts/build-win-zip.sh
 ```
 
 - `scripts/` 是唯一改动面；`release/` 是产物目录，不要直接改里面的脚本当作修复
-- 测试文件（`scripts/test/*.test.js`）纳入版本控制；当前基线：**330 项测试 / 40 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖，`check-test-inventory.js` 会直接拦下
+- 测试文件（`scripts/test/*.test.js`）纳入版本控制；当前基线：**341 项测试 / 41 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖，`check-test-inventory.js` 会直接拦下
 - 推送任意分支或 PR：只做源码语法、版本一致性、构建矩阵、测试清单、PowerShell 解析、全部单元测试与 Go 启动器测试，不发布
 - GitHub Release 通过手动运行 `Windows Release` 工作流触发；当前对外发布只含 WorkBuddy 国内版便携包与 `SHA256SUMS.txt`
 - 版本号三处同步：`scripts/daemon.js` 的 `DAEMON_VERSION` + `DAEMON_BUILD_ID`、本 README 的当前版本行与构建示例、`scripts/check-release-config.js` 校验
