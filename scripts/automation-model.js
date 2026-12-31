@@ -86,7 +86,15 @@ async function selectAutomationModel({ model, conversationId, accountUid }) {
     if (!previousModel) throw new Error('无法确认当前模型');
     model = target.option.id;
     changed = previousModel !== model;
-    if (changed) target.props.onSelect();
+    let storedModel = null;
+    if (storageKey) {
+      try { storedModel = JSON.parse(previousRaw || '{}').id || null; } catch (_) {}
+    }
+    // WorkBuddy 5.14.2：若 localStorage 里存的是已失效的旧模型 ID，新建任务页会回退
+    // 显示默认模型，导致 previousModel 已是目标模型但 localStorage 仍是旧 ID。此时
+    // 必须再调用一次 onSelect，让页面把目标模型写回偏好，否则下面永远等不到目标 ID。
+    const needsStorageRepair = !!storageKey && storedModel !== model;
+    if (changed || needsStorageRepair) target.props.onSelect();
     for (let attempt = 0; attempt < 50; attempt++) {
       if (selectedModel() && (!target.option.name || (trigger.innerText || trigger.textContent || '').includes(target.option.name))) {
         return { model, displayName: target.option.name || '', previousModel, changed, storageKey, previousRaw,

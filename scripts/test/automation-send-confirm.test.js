@@ -171,6 +171,83 @@ test('模型菜单关闭：onSelect 后用不受定时器节流的让出（yield
   assert.match(modelSource, /const yieldTask = \(\) => new Promise\(\(resolve\) => \{[\s\S]*?MessageChannel/);
 });
 
+test('新建任务模型偏好修复：页面回退显示目标模型但 localStorage 仍是失效旧 ID 时强制重选并写回', async (t) => {
+  const { selectAutomationModel } = require('../automation-model.js');
+  const makeEnv = ({ storedId, uiModelId }) => {
+    const key = 'cb-newtask:model:u-stale';
+    const models = [
+      { id: 'fast-model', name: '快速' },
+      { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash' },
+      { id: 'hy4.1-flash', name: 'Hy4.1 flash' },
+    ];
+    let stored = JSON.stringify({ id: storedId });
+    let popoverOpen = false;
+    let selectCalls = 0;
+    const trigger = {
+      innerText: (models.find((m) => m.id === uiModelId) || {}).name || '',
+      getBoundingClientRect: () => ({ width: 100, height: 30 }),
+      click() { popoverOpen = true; },
+    };
+    const doc = {
+      querySelectorAll(selector) {
+        if (selector === 'button.cr-model-selector__trigger') return [trigger];
+        if (selector === 'button.conversation-list-tab-button.active') return [{ getAttribute: () => '新建任务', textContent: '新建任务' }];
+        if (selector === '.cr-model-selector__item') {
+          if (!popoverOpen) return [];
+          return models.map((m) => {
+            const element = {};
+            element['__reactFiber$test'] = {
+              memoizedProps: {
+                option: m,
+                isSelected: m.id === uiModelId,
+                onSelect() {
+                  selectCalls += 1;
+                  stored = JSON.stringify({ id: m.id, isThinking: true });
+                  trigger.innerText = m.name;
+                  popoverOpen = false;
+                },
+              },
+              return: null,
+            };
+            return element;
+          });
+        }
+        return [];
+      },
+      querySelector(selector) {
+        if (selector === '.cr-model-selector__popover') return popoverOpen ? {} : null;
+        if (selector === 'button.conversation-list-tab-button.active') return { getAttribute: () => '新建任务', textContent: '新建任务' };
+        return null;
+      },
+    };
+    const win = { localStorage: {
+      getItem: (k) => (k === key ? stored : null),
+      setItem: (k, v) => { if (k === key) stored = v; },
+      removeItem: (k) => { if (k === key) stored = null; },
+    } };
+    return { key, doc, win, getStored: () => stored, getSelectCalls: () => selectCalls };
+  };
+  const originalDocument = global.document;
+  const originalWindow = global.window;
+  t.after(() => { global.document = originalDocument; global.window = originalWindow; });
+
+  const stale = makeEnv({ storedId: 'hy4flash-free', uiModelId: 'hy4.1-flash' });
+  global.document = stale.doc;
+  global.window = stale.win;
+  const repaired = await selectAutomationModel({ model: 'hy4.1-flash', accountUid: 'u-stale' });
+  assert.equal(repaired.changed, false, '界面本来就是目标模型，不应记作用户可见的切换');
+  assert.equal(stale.getSelectCalls(), 1, '持久化旧 ID 与目标不一致时必须重新调用 onSelect 写回');
+  assert.equal(JSON.parse(stale.getStored()).id, 'hy4.1-flash');
+
+  const switching = makeEnv({ storedId: 'deepseek-v4.1-flash', uiModelId: 'deepseek-v4.1-flash' });
+  global.document = switching.doc;
+  global.window = switching.win;
+  const switched = await selectAutomationModel({ model: 'hy4.1-flash', accountUid: 'u-stale' });
+  assert.equal(switched.changed, true);
+  assert.equal(switching.getSelectCalls(), 1);
+  assert.equal(JSON.parse(switching.getStored()).id, 'hy4.1-flash');
+});
+
 test('启动骨架遮罩：窗口最小化时摘掉 #skeleton-root / #sk-overlay，不依赖 rAF', () => {
   // 1) 表达式本身在假 DOM 上可用
   const match = daemonSource.match(/function automationDismissSkeletonExpression\(\) \{\n  return `([\s\S]*?)`;\n\}/);
