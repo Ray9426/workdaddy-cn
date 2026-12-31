@@ -152,6 +152,31 @@ https://github.com/Ray9426/workdaddy-cn (WorkBuddy domestic edition only):
 - Added regression tests for shared persona resync and the renderer probe wait
   (324 tests / 39 files total).
 
+Modifications made on 2026-12-31 by the maintainer of
+https://github.com/Ray9426/workdaddy-cn (WorkBuddy domestic edition only):
+- Added WorkBuddy 5.14.2 compatibility: the packaged 5.14.2 client strips
+  --remote-debugging-port/--inspect and only enables CDP in development mode,
+  so Windows official WorkBuddy profiles on 5.14.2+ now launch with
+  NODE_ENV=development and WORKBUDDY_REMOTE_DEBUGGING_PORT, while older
+  versions keep the previous launch environment.
+- Followed the development-mode authentication file rename to
+  workbuddy-desktop-dev.info / workbuddy-desktop-ai-dev.info (both live and
+  extension auth locations): WorkDaddy's AUTH_FILE and related markers follow
+  the -dev basename, and a one-time migration copies the existing production
+  login file into the -dev positions and renames the old files to
+  .wd-prod-backup outside the *.info scan path, guarded by a migration marker
+  so logged-out accounts are not resurrected.
+- Fixed one-click relaunch returning 409 on 5.14.2: the root WorkBuddy.exe
+  --wb-activation-tray-host process and versions\<version>\WorkBuddy-app.exe
+  now normalize to the same installation root in process verification and
+  running-binary selection, while processes from different installation
+  roots are still rejected.
+- Invalidated stale wbBinaryCache entries when the cached binary no longer
+  exists (client updates remove old versions\<version>\ directories).
+- Added regression tests for 5.14.2 detection, launch environment injection,
+  auth-file migration, development auth paths and versioned-install process
+  coexistence (330 tests / 40 files total).
+
 This program is licensed under the GNU Affero General Public License v3.0 or
 later (AGPL-3.0-or-later). The original upstream license notice is preserved
 in LICENSE; the full GNU AGPL v3 text is in LICENSE.AGPL-3.0.txt.

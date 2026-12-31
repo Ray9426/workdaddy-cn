@@ -17,7 +17,7 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 
 **来源（不是原创）**：WorkDaddy 原项目仓库已不可用，源码由社区从本机安装版 **1.2.23** 完整重建；本仓在其社区重建版本上接手，独立维护、发现即修、按 bug 出修复版。版权与许可沿用 AGPL-3.0-or-later，原始版权声明见 `LICENSE`，每一版改了什么记在 `NOTICE`。
 
-- 当前版本：`5.2.10`（`DAEMON_BUILD_ID = release-5.2.10-persona-session-sync-fix`）
+- 当前版本：`5.2.11`（`DAEMON_BUILD_ID = release-5.2.11-workbuddy-5142-compat`）
 - 技术栈：纯 Node.js + 浏览器 JavaScript，无构建期打包，运行时只依赖 `ws`
 - 平台：Windows 10/11 x64（当前维护重点；macOS / Linux 脚本保留）
 
@@ -64,6 +64,13 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 ---
 
 ## 本分支已修的问题（上游没有的）
+
+### WorkBuddy 5.14.2 适配
+
+- **5.14.2 调试端口被门控** —— 5.14.2 打包版启动时剥离 `--remote-debugging-port` / `--inspect`，仅开发态放行；现在对 Windows 官方版（`workbuddy-cn` / `workbuddy-ai`，安装版本 ≥ 5.14.2）自动以 `NODE_ENV=development` 启动并设置 `WORKBUDDY_REMOTE_DEBUGGING_PORT`，低版本维持原启动方式
+- **开发态登录位切到 `-dev.info`** —— 客户端在 `NODE_ENV=development` 下改用 `workbuddy-desktop-dev.info` / `workbuddy-desktop-ai-dev.info`；现在 WorkDaddy 登录位自动跟随，并在首次升级后从原正式登录文件迁移两处登录位（旧文件改名 `.wd-prod-backup` 移出扫描范围，迁移标记防已登出账号复活）
+- **5.14.2 常驻激活托盘子进程导致一键恢复恒 409** —— 根目录 `WorkBuddy.exe --wb-activation-tray-host` 与 `versions\<版本>\WorkBuddy-app.exe` 同属一个安装根，进程验证与运行目标选择按同一安装根归一，不再误判多个安装目录；不同安装目录仍拒绝
+- **升级后旧版本主程序缓存失效** —— 客户端升级会删除旧 `versions\<版本>\` 目录，`wbBinaryCache` 增加文件存在性校验并自动重算
 
 ### 账号与会话
 
@@ -121,7 +128,7 @@ WorkDaddy 是 WorkBuddy / CodeBuddy 桌面端的**本地增强助手**：多账�
 
 ### Windows 便携版
 
-从 [Releases 页](https://github.com/Ray9426/workdaddy-cn/releases) 下载最新版本（当前 **v5.2.10**）的 `WorkDaddy-Portable-5.2.10.zip`，解压到任意目录：
+从 [Releases 页](https://github.com/Ray9426/workdaddy-cn/releases) 下载最新版本（当前 **v5.2.11**）的 `WorkDaddy-Portable-5.2.11.zip`，解压到任意目录：
 
 1. 先退出 WorkBuddy 客户端与旧版 WorkDaddy（运行目录里的 `Stop-WorkDaddy.cmd`）
 2. 解压覆盖到程序目录（首次安装则解压到新目录即可）
@@ -187,14 +194,14 @@ node scripts/check-release-config.js
 node --test --test-timeout=120000 scripts/test/*.test.js
 
 # 四个产品全量构建（需要 Git Bash、Inno Setup 6、Python、Go）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.10
+powershell -File scripts/build-win-release.ps1 -Version 5.2.11
 
 # 只打一个产品的便携包（不清理 release/，避免删掉其它产品的产物）
 WORKDADDY_BUILD_PROFILE=codedaddycn bash scripts/build-win-zip.sh
 ```
 
 - `scripts/` 是唯一改动面；`release/` 是产物目录，不要直接改里面的脚本当作修复
-- 测试文件（`scripts/test/*.test.js`）纳入版本控制；当前基线：**324 项测试 / 39 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖，`check-test-inventory.js` 会直接拦下
+- 测试文件（`scripts/test/*.test.js`）纳入版本控制；当前基线：**330 项测试 / 40 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖，`check-test-inventory.js` 会直接拦下
 - 推送任意分支或 PR：只做源码语法、版本一致性、构建矩阵、测试清单、PowerShell 解析、全部单元测试与 Go 启动器测试，不发布
 - GitHub Release 通过手动运行 `Windows Release` 工作流触发；当前对外发布只含 WorkBuddy 国内版便携包与 `SHA256SUMS.txt`
 - 版本号三处同步：`scripts/daemon.js` 的 `DAEMON_VERSION` + `DAEMON_BUILD_ID`、本 README 的当前版本行与构建示例、`scripts/check-release-config.js` 校验
