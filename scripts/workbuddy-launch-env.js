@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { isWorkBuddyDevToolsCompat } = require('./workbuddy-dev-compat.js');
 
 // Update origins differ from the billing/API host (CN uses codebuddy.cn there).
 const UPDATE_ORIGINS = Object.freeze({
@@ -34,6 +35,10 @@ function getWorkBuddyLaunchEnv(profile, dataDir, platform = process.platform, en
     TEMP: tempDir,
     TMP: tempDir,
   };
+  // [wd-5.14] WorkBuddy 5.14.2 打包版会剥离 --remote-debugging-port/--inspect 等调试参数，
+  // 只有 isOfficeDevToolsEnabled() 为真才放行；对打包版唯一的开关是 NODE_ENV=development。
+  // 注意客户端在 NODE_ENV=development 时会改用带 -dev 后缀的登录文件（见 workbuddy-dev-compat.js）。
+  if (isWorkBuddyDevToolsCompat(profile, platform)) overrides.NODE_ENV = 'development';
   // Windows keys are case-insensitive. Remove aliases before adding canonical
   // names; Node otherwise passes only the first case variant to the child.
   for (const key of Object.keys(childEnv)) {

@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { readWorkBuddyTarget } = require('./workbuddy-target.js');
+const { detectWorkBuddyDevToolsCompat } = require('./workbuddy-dev-compat.js');
 
 // 注意：此处用 plat 而非 platform，避免与 getProfile 内部的 platform 字符串参数混淆
 const plat = require('./platform.js');
@@ -276,7 +277,7 @@ const BUILD_RUNTIME_FILES = [
   'credit-resource-queries.js', 'credit-request-usage.js', 'credit-history-sync.js',
   'credit-usage-store.js', 'credit-rotation.js', 'token-stats.js', 'growth-active.js',
   'growth-daily.js', 'atomic-file-write.js', 'client-launch-settings.js',
-  'client-temp.js', 'workbuddy-launch-env.js', 'ui-port.js', 'checkin-result.js',
+  'client-temp.js', 'workbuddy-launch-env.js', 'workbuddy-dev-compat.js', 'ui-port.js', 'checkin-result.js',
   'lib.js', 'platform.js', 'profiles.js', 'workbuddy-target.js', 'cdp-targets.js',
   'sentry-report.js', 'usage-report.js', 'update-service.js', 'watchdog.js',
   'install.sh', 'relaunch-with-cdp.sh', 'uninstall.sh', 'apply-update.sh',
@@ -437,7 +438,9 @@ function getProfile(id = process.env.WBSWITCH_PROFILE || 'workbuddy-cn', options
     const env = options.env || process.env;
     const dataDir = options.dataDir || env.WBSWITCH_DATA_DIR || profileDataDir(base);
     const target = readWorkBuddyTarget({ dataDir, profileId: key, env, platform });
-    return applyWorkBuddyTarget(base, target);
+    const resolved = applyWorkBuddyTarget(base, target);
+    // [wd-5.14] 5.14.2+ 打包版需要以 NODE_ENV=development 启动才能开 CDP，登录位也随之带 -dev 后缀。
+    return { ...resolved, devToolsCompat: detectWorkBuddyDevToolsCompat(resolved, platform) };
   }
   throw new Error(`未知客户端 profile: ${id}`);
 }

@@ -498,15 +498,22 @@ function isLegacyDataDir(dataDir) {
 //   macOS: ~/Library/Application Support/...   Windows: %LOCALAPPDATA%\...   Linux: ~/.local/share/...
 // 正常路径已由 profile 给出；此处的兜底仅在 profile 未提供 authFile 时使用。
 const ACTIVE_PROFILE = getProfile();
-const AUTH_FILE = process.env.WBSWITCH_AUTH_FILE !== undefined
+// [wd-5.14] WorkBuddy 5.14.2+ 需要以 NODE_ENV=development 启动才能开 CDP，
+// 客户端此时会把登录凭据名从 workbuddy-desktop(.| -ai.)info 切到带 -dev 后缀的文件；
+// WorkDaddy 的登录位必须跟随，否则写/读的仍是客户端已经不看的旧文件。
+function devCompatAuthFile(file) {
+  if (!file || !ACTIVE_PROFILE || !ACTIVE_PROFILE.devToolsCompat) return file;
+  return require('./workbuddy-dev-compat.js').devAuthFileForPath(file);
+}
+const EXPLICIT_AUTH_FILE = process.env.WBSWITCH_AUTH_FILE !== undefined;
+const AUTH_FILE = EXPLICIT_AUTH_FILE
   ? process.env.WBSWITCH_AUTH_FILE
-  : (ACTIVE_PROFILE.authFile === null ? null : (ACTIVE_PROFILE.authFile || path.join(
+  : devCompatAuthFile(ACTIVE_PROFILE.authFile === null ? null : (ACTIVE_PROFILE.authFile || path.join(
       plat.extensionAuth,
       'workbuddy-desktop.info'
     )));
 
 const LOGOUT_MARKER = `${AUTH_FILE}.logged-out`;
-const EXPLICIT_AUTH_FILE = process.env.WBSWITCH_AUTH_FILE !== undefined;
 const DYNAMIC_AUTH_DISCOVERY = ACTIVE_PROFILE.kind !== 'codebuddy' && !EXPLICIT_AUTH_FILE && !!ACTIVE_PROFILE.authFile && !!ACTIVE_PROFILE.capabilities.accounts;
 
 function authDir(file = AUTH_FILE) {

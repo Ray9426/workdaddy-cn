@@ -64,6 +64,7 @@ const { replaceFileWithRetry } = require('./atomic-file-write.js');
 const { parseUiPortState, profileUiPortCandidates } = require('./ui-port.js');
 const { getClientLaunchArgs } = require('./client-launch-settings.js');
 const { getWorkBuddyLaunchEnv } = require('./workbuddy-launch-env.js');
+const { ensureWorkBuddyDevAuthMigrated } = require('./workbuddy-dev-compat.js');
 const { runPendingClientTempCleanup } = require('./client-temp.js');
 
 const SCRIPTS_DIR = __dirname;
@@ -561,7 +562,7 @@ function workBuddyProcessEnumeration(binary = null) {
   );
   if (!binary) return enumeration;
   const verified = filterVerifiedWindowsProcesses(
-    binary, enumeration.processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
+    binary, enumeration.processes, fs.realpathSync.native, PROFILE_BINARY_NAMES, { versionedInstall: true }
   );
   // 枚举本身不完整时不要先抛“安装目录不匹配”：交给 assertProcessEnumerationComplete
   // 给出统一的“无法确认客户端进程状态”提示。完整枚举下才检查目录归属。
@@ -746,7 +747,9 @@ function findNode() {
 // ---------- 定位 WorkBuddy.exe（环境变量 > 运行进程 > App Paths/卸载注册表 > 常见便携路径） ----------
 let wbBinaryCache = null;
 function findWorkBuddy() {
-  if (wbBinaryCache) return wbBinaryCache;
+  // [wd-5.14] 客户端升级会删除旧 versions\<版本>\ 目录，缓存失效必须重算。
+  if (wbBinaryCache && fs.existsSync(wbBinaryCache)) return wbBinaryCache;
+  wbBinaryCache = null;
   const tryFile = (p) => {
     try {
       const candidate = String(p || '').trim().replace(/^"(.*)"(?:,\d+)?$/, '$1').replace(/,\d+$/, '');
@@ -759,7 +762,9 @@ function findWorkBuddy() {
   };
   const runningBin = selectRunningProfileBinary(
     [...PROFILE_BINARY_NAMES],
-    filterProcessList(getWorkBuddyProcesses(), (process) => !isPrewarmProcess(process))
+    filterProcessList(getWorkBuddyProcesses(), (process) => !isPrewarmProcess(process)),
+    fs.realpathSync.native,
+    { versionedInstall: true }
   );
   const envBin = tryFile(process.env.WBSWITCH_WORKBUDDY_BIN);
   if (process.env.WBSWITCH_WORKBUDDY_BIN && !envBin) {
@@ -1307,8 +1312,15 @@ function launchWorkBuddy(wb) {
   const args = environmentMode ? [] : ['--remote-debugging-port=' + CDP_PORT];
   if (PROFILE.nativeDebugPort) args.push('--inspect=127.0.0.1:' + PROFILE.nativeDebugPort);
   args.push(...getClientLaunchArgs(DATA_DIR, PROFILE.id, process.platform));
+  // [wd-5.14] 5.14.2+ 需要在启动前把原登录文件迁到开发态登录位（-dev.info），
+  // 让客户端在 NODE_ENV=development 下仍保持已登录；迁移失败不阻断启动。
+  try { ensureWorkBuddyDevAuthMigrated(PROFILE, DATA_DIR, log); } catch (error) {
+    log('[wd-5.14] 迁移开发态登录位失败: ' + ((error && error.message) || error));
+  }
   const env = getWorkBuddyLaunchEnv(PROFILE, DATA_DIR, process.platform, process.env);
-  if (environmentMode) env.WORKBUDDY_REMOTE_DEBUGGING_PORT = String(CDP_PORT);
+  // [wd-5.14] 5.14.2 打包版只认 WORKBUDDY_REMOTE_DEBUGGING_PORT（配合 NODE_ENV=development），
+  // 命令行参数会被剥离；旧版本无该变量也无副作用，统一设置。
+  env.WORKBUDDY_REMOTE_DEBUGGING_PORT = String(CDP_PORT);
   const child = spawn(wb, args, {
     // WorkBuddy 是 GUI 程序：windowsHide:true 会把 STARTUPINFO 的 wShowWindow 置为 SW_HIDE，
     // 新版 Electron 主窗口显示走 ShowWindow(SW_SHOWDEFAULT) 会继承该值，导致主窗口隐藏启动、

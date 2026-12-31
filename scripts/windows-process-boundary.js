@@ -335,6 +335,31 @@ function sameWindowsPath(a, b) {
     path.win32.normalize(String(b)).replace(/[\\/]+$/, '').toLowerCase();
 }
 
+// [wd-5.14] WorkBuddy 版本化安装（5.13+）：安装根的 WorkBuddy.exe 是启动桩，真正的
+// Electron 主程序在 versions\<版本>\WorkBuddy-app.exe；5.14.2 起客户端还会常驻一个
+// 根目录 WorkBuddy.exe --wb-activation-tray-host 子进程。两者同属一次安装，进程验证
+// 与运行目标选择都要按「同一安装根」归一，而不是要求可执行文件目录完全相等。
+function workBuddyVersionedInstallRoot(candidate) {
+  if (!candidate) return '';
+  const normalized = path.win32.normalize(String(candidate));
+  const versionDir = path.win32.dirname(normalized);
+  const versionsDir = path.win32.dirname(versionDir);
+  if (path.win32.basename(versionsDir).toLowerCase() !== 'versions') return '';
+  return path.win32.dirname(versionsDir);
+}
+
+function workBuddyInstallRootForPath(candidate) {
+  if (!candidate) return '';
+  const normalized = path.win32.normalize(String(candidate));
+  return workBuddyVersionedInstallRoot(normalized) || path.win32.dirname(normalized);
+}
+
+function sameWorkBuddyInstallRoot(left, right) {
+  const leftRoot = workBuddyInstallRootForPath(left);
+  const rightRoot = workBuddyInstallRootForPath(right);
+  return !!leftRoot && !!rightRoot && sameWindowsPath(leftRoot, rightRoot);
+}
+
 function resolveWindowsCommandToken(value, realpath = fs.realpathSync.native) {
   if (typeof value !== 'string' || !value || value !== value.trim() || /[\r\n\0]/.test(value)) {
     throw new Error('Windows command token path contains leading, trailing, or control whitespace');
@@ -377,7 +402,7 @@ function assertSameProcessIdentity(original, current) {
   return after;
 }
 
-function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs.realpathSync.native, allowedProcessNames = null) {
+function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs.realpathSync.native, allowedProcessNames = null, options = {}) {
   const expected = resolveWindowsExecutable(expectedBinary, realpath);
   const expectedDir = path.win32.dirname(expected);
   const expectedName = path.win32.basename(expected).toLowerCase();
@@ -388,6 +413,7 @@ function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs
       (!allowedProcessNames && !ALLOWED_WORKBUDDY_PROCESS_NAMES.has(expectedName))) {
     throw new Error('Expected executable is not a WorkBuddy-family binary');
   }
+  const versionedInstall = options && options.versionedInstall === true;
   const verified = [];
   for (const item of Array.isArray(processes) ? processes : []) {
     const process = validateProcessRecord(item);
@@ -404,7 +430,10 @@ function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs
     if (path.win32.basename(executable).toLowerCase() !== name) {
       throw new Error(`Executable name does not match CIM Name for PID ${process.ProcessId}`);
     }
-    if (!sameWindowsPath(path.win32.dirname(executable), expectedDir)) continue;
+    const sameDir = sameWindowsPath(path.win32.dirname(executable), expectedDir);
+    // [wd-5.14] 版本化安装：接受同一安装根下的根目录启动桩与 versions\*\ 主程序
+    // （5.14.2 的激活托盘子进程就是根目录 WorkBuddy.exe，与 WorkBuddy-app.exe 并存）。
+    if (!sameDir && !(versionedInstall && sameWorkBuddyInstallRoot(executable, expected))) continue;
     verified.push({ ...process, ExecutablePath: executable });
   }
   return verified;
@@ -415,7 +444,7 @@ function selectVerifiedProcessPids(expectedBinary, processes, realpath = fs.real
     .map((process) => process.ProcessId);
 }
 
-function selectRunningProfileBinary(profileNames, processes, realpath = fs.realpathSync.native) {
+function selectRunningProfileBinary(profileNames, processes, realpath = fs.realpathSync.native, options = {}) {
   const names = profileNames instanceof Set ? profileNames : new Set(profileNames || []);
   const binaries = new Map();
   for (const item of Array.isArray(processes) ? processes : []) {
@@ -432,8 +461,23 @@ function selectRunningProfileBinary(profileNames, processes, realpath = fs.realp
     }
     binaries.set(executable.toLowerCase(), executable);
   }
+  const values = Array.from(binaries.values());
+  if (values.length > 1 && options && options.versionedInstall === true) {
+    // [wd-5.14] 同一安装根内根目录启动桩 + versions\<版本>\*-app.exe 视为同一安装，
+    // 优先返回真正持有 CDP 的 *-app.exe；不同安装根仍按原逻辑拒绝。
+    const roots = new Map();
+    for (const executable of values) {
+      const root = workBuddyInstallRootForPath(executable).toLowerCase();
+      if (!roots.has(root)) roots.set(root, []);
+      roots.get(root).push(executable);
+    }
+    if (roots.size === 1) {
+      const group = Array.from(roots.values())[0];
+      return group.find((executable) => /-app\.exe$/i.test(path.win32.basename(executable))) || group[0];
+    }
+  }
   if (binaries.size > 1) throw new Error('检测到当前 profile 在多个安装目录运行，无法安全选择目标');
-  return binaries.size ? Array.from(binaries.values())[0] : null;
+  return binaries.size ? values[0] : null;
 }
 
 function selectUniqueDiscoveredBinary(profileNames, candidates, realpath = fs.realpathSync.native) {

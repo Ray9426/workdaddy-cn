@@ -91,6 +91,7 @@ const {
 } = require('./wallpaper-video');
 const { readClientLaunchSettings, setClientLaunchSettings, getClientLaunchArgs } = require('./client-launch-settings.js');
 const { getWorkBuddyLaunchEnv } = require('./workbuddy-launch-env.js');
+const { ensureWorkBuddyDevAuthMigrated } = require('./workbuddy-dev-compat.js');
 const { inspectClientTemp, requestClientTempCleanup, runPendingClientTempCleanup } = require('./client-temp.js');
 const PROBE_CLIENT_RUNNING = process.argv.includes('--probe-client-running');
 const daemonExitIntent = require('./daemon-exit.js');
@@ -4955,7 +4956,10 @@ function workBuddyVersionedBinary(configuredBin) {
 
 function resolveWorkBuddyBinary() {
   if (!IS_WIN) return WORKBUDDY_BINARY;
-  if (wbBinaryCache) return wbBinaryCache;
+  // [wd-5.14] 客户端升级会删掉旧 versions\<版本>\ 目录，缓存路径失效必须重算，
+  // 否则一直指向已删除的旧主程序，重启/退出都会报找不到可执行文件。
+  if (wbBinaryCache && fs.existsSync(wbBinaryCache)) return wbBinaryCache;
+  wbBinaryCache = null;
   const tryFile = (p) => {
     try {
       const candidate = String(p || '').trim().replace(/^"(.*)"(?:,\d+)?$/, '$1').replace(/,\d+$/, '');
@@ -4972,7 +4976,11 @@ function resolveWorkBuddyBinary() {
   const processEnumeration = enumerateWindowsWorkBuddyProcesses();
   // 解析运行中的安装目录前必须确认枚举完整，部分结果不得用来选择或无进程结论。
   assertProcessEnumerationComplete(processEnumeration);
-  const runningBin = selectRunningProfileBinary(PROFILE_BINARY_NAMES, processEnumeration.processes);
+  // [wd-5.14] 版本化安装下根目录启动桩与 versions\<版本>\*-app.exe（含激活托盘子进程
+  // WorkBuddy.exe --wb-activation-tray-host）同属一次安装，按同一安装根归一选择。
+  const runningBin = selectRunningProfileBinary(
+    PROFILE_BINARY_NAMES, processEnumeration.processes, fs.realpathSync.native, { versionedInstall: true }
+  );
   const configuredTarget = readWorkBuddyTarget({ dataDir: DATA_DIR, profileId: PROFILE.id });
   const configuredBin = tryFile(configuredTarget.binary);
   if (configuredTarget.configured && !configuredBin) {
@@ -5250,8 +5258,10 @@ function verifiedWindowsWorkBuddyProcesses(binary) {
   const enumeration = enumerateWindowsWorkBuddyProcesses();
   // 退出/重启/替换等破坏性路径都依赖本函数：枚举不完整时必须失败关闭。
   assertProcessEnumerationComplete(enumeration);
+  // [wd-5.14] 版本化安装（5.13+）的根目录启动桩与 versions\<版本>\*-app.exe 同属同一安装根，
+  // 必须都计入已验证进程；否则 5.14.2 常驻的激活托盘子进程会让"枚举数 != 已验证数"恒失败。
   const verified = filterVerifiedWindowsProcesses(
-    binary, enumeration.processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
+    binary, enumeration.processes, fs.realpathSync.native, PROFILE_BINARY_NAMES, { versionedInstall: true }
   );
   if (enumeration.processes.length !== verified.length) {
     throw new Error('存在当前 profile 进程，但没有进程属于已验证安装目录；登录信息未修改');
@@ -5522,8 +5532,16 @@ function relaunchWorkBuddy() {
       if (IS_WIN) await runPendingClientTempCleanup(DATA_DIR, PROFILE, {
         isStopped: () => verifiedWindowsWorkBuddyProcesses(command).length === 0,
       });
+      if (IS_WIN) {
+        try { ensureWorkBuddyDevAuthMigrated(PROFILE, DATA_DIR, log); } catch (error) {
+          log('[wd-5.14] 迁移开发态登录位失败: ' + ((error && error.message) || error));
+        }
+      }
       const childEnv = getWorkBuddyLaunchEnv(PROFILE, DATA_DIR, process.platform, process.env);
-      if (environmentMode) childEnv.WORKBUDDY_REMOTE_DEBUGGING_PORT = String(port);
+      // [wd-5.14] 5.14.2 打包版即使命令行带 --remote-debugging-port 也会被剥离，需由
+      // WORKBUDDY_REMOTE_DEBUGGING_PORT 环境变量配合 NODE_ENV=development 启用 CDP；
+      // 对旧版本/自定义目标该变量无副作用，统一设置。
+      childEnv.WORKBUDDY_REMOTE_DEBUGGING_PORT = String(port);
       if (viaLauncher) {
         // 关键：启动器要用它自己环境的 $HOME 反推真实家目录，必须还原真实 HOME
         const launcherHome = resolveLauncherHome(command);
